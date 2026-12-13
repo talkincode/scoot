@@ -39,6 +39,18 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .linux and target.result.abi.isMusl()) {
         exe.linkage = .static;
     }
+    if (target.result.abi.isAndroid()) {
+        // Android's loader requires PIE. The dedicated script supplies the NDK
+        // libc definition and a private Zig tree checked against bionic's ABI.
+        const sdk = b.option([]const u8, "android-toolchain", "Directory with checked Zig lib and Android libc.conf") orelse
+            @panic("use make android-arm64 to build against the Android NDK");
+        exe.zig_lib_dir = .{ .cwd_relative = b.pathJoin(&.{ sdk, "lib" }) };
+        exe.setLibCFile(.{ .cwd_relative = b.pathJoin(&.{ sdk, "libc.conf" }) });
+        exe.root_module.link_libc = true;
+        exe.root_module.pic = true;
+        exe.pie = true;
+        exe.linkage = .dynamic;
+    }
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

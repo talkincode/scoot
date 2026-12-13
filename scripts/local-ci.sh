@@ -67,6 +67,9 @@ git archive HEAD | tar -x -C "$clean_tmp"
 step "zig build -Doptimize=ReleaseSmall"
 "$ZIG" build -Doptimize=ReleaseSmall
 
+step "Offline one-shot session smoke"
+python3 eval/session_smoke.py
+
 # 6. CLI smoke — matches CI `zig build run -- --version`.
 step "CLI smoke (--version)"
 "$ZIG" build run -- --version

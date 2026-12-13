@@ -135,20 +135,39 @@ pub const Session = struct {
         try writeMessagesJsonl(w, self.archiveItems());
     }
 
-    /// Writes the current complete transcript cleanly to `<sessions_dir>/<id>.jsonl`.
+    /// Publish a complete, loadable transcript in a single same-directory rename.
     pub fn persist(self: *const Session, io: std.Io, sessions_dir: []const u8) !void {
+        if (!isSafeSessionId(self.id)) return error.InvalidSessionId;
+        const history = self.archiveItems();
+        if (history.len == 0 or !isFinalReply(history[history.len - 1])) return error.InvalidSessionLog;
         var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrint(&pathbuf, "{s}/{s}.jsonl", .{ sessions_dir, self.id });
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        defer file.close(io);
-        file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600)) catch {};
+        const cwd = std.Io.Dir.cwd();
 
+        // A rename could otherwise silently replace an explicitly read-only file.
+        if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .file) return error.InvalidSessionLog;
+            if (st.permissions.readOnly()) return error.AccessDenied;
+        } else |err| if (err != error.FileNotFound) return err;
+
+        var pending = try cwd.createFileAtomic(io, path, .{
+            .replace = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        defer pending.deinit(io);
         var buf: [4096]u8 = undefined;
-        var fw = file.writer(io, &buf);
+        var fw = pending.file.writer(io, &buf);
         try self.writeJsonl(&fw.interface);
         try fw.interface.flush();
+        if (fw.logicalPos() > max_session_jsonl_bytes) return error.SessionTooLarge;
+        try pending.file.sync(io);
+        try pending.replace(io);
     }
 };
+
+fn isFinalReply(msg: llm.Message) bool {
+    return msg.role == .assistant and msg.tool_calls.len == 0;
+}
 
 fn freeArchivedMessages(gpa: std.mem.Allocator, items: []const llm.Message) void {
     for (items) |m| {
@@ -208,10 +227,16 @@ pub fn latestSessionId(arena: std.mem.Allocator, io: std.Io, sessions_dir: []con
 pub fn loadById(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8, id: []const u8) !Loaded {
     if (!isSafeSessionId(id)) return error.InvalidSessionId;
     const path = try std.fmt.allocPrint(arena, "{s}/{s}.jsonl", .{ sessions_dir, id });
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_session_jsonl_bytes)) catch |err| switch (err) {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return error.SessionNotFound,
         else => return err,
     };
+
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.InvalidSessionLog;
+    var reader = file.reader(io, &.{});
+    const bytes = try reader.interface.allocRemaining(arena, .limited(max_session_jsonl_bytes));
+    if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.InvalidSessionLog;
 
     var messages: std.ArrayList(llm.Message) = .empty;
     var it = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -221,6 +246,7 @@ pub fn loadById(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8, 
         try messages.append(arena, try parseMessageLine(arena, line));
     }
 
+    if (messages.items.len == 0 or !isFinalReply(messages.items[messages.items.len - 1])) return error.InvalidSessionLog;
     return .{
         .id = try arena.dupe(u8, id),
         .messages = messages.items,
@@ -266,6 +292,8 @@ fn summarizeFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, id: []c
     const buf = try arena.alloc(u8, jsonl_line_buffer_bytes);
     var fr = file.reader(io, buf);
 
+    if ((try file.length(io)) > max_session_jsonl_bytes) return error.SessionTooLarge;
+    var complete = false;
     var count: usize = 0;
     var first_user_summary: []const u8 = "";
     while (try readJsonLine(&fr.interface)) |raw_line| {
@@ -273,10 +301,12 @@ fn summarizeFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, id: []c
         if (line.len == 0) continue;
         const msg = try parseMessageLine(arena, line);
         count += 1;
+        complete = isFinalReply(msg);
         if (first_user_summary.len == 0 and msg.role == .user) {
             first_user_summary = try summarizeContent(arena, msg.content);
         }
     }
+    if (!complete) return error.InvalidSessionLog;
     return .{
         .id = try arena.dupe(u8, id),
         .mtime_ms = mtime_ms,
@@ -351,9 +381,8 @@ pub fn isSafeSessionId(id: []const u8) bool {
 fn readJsonLine(in: *std.Io.Reader) !?[]const u8 {
     const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
         error.EndOfStream => {
-            const rest = in.take(in.bufferedLen()) catch return null;
-            if (rest.len == 0) return null;
-            return rest;
+            if (in.bufferedLen() != 0) return error.InvalidSessionLog;
+            return null;
         },
         else => return err,
     };
@@ -388,4 +417,63 @@ test "session: round-trips tool_calls and tool_call_id through JSONL" {
     try std.testing.expectEqual(@as(usize, 1), loaded.messages[1].tool_calls.len);
     try std.testing.expectEqualStrings("bash", loaded.messages[1].tool_calls[0].name);
     try std.testing.expectEqualStrings("call_1", loaded.messages[2].tool_call_id.?);
+}
+
+test "session: ignore empty, torn, and tool-only tails when choosing a session" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user = "{\"role\":\"user\",\"content\":\"hello\"}\n";
+    const answer = "{\"role\":\"assistant\",\"content\":\"ok\"}";
+    const invalid = [_][]const u8{
+        "",
+        " \n",
+        user,
+        user ++ answer,
+        user ++ "{\"role\":\"assistant\"\n",
+        user ++ "{\"role\":\"assistant\",\"tool_calls\":[{\"name\":\"read\",\"id\":\"1\"}]}\n",
+    };
+    for (invalid) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "bad.jsonl", .data = data });
+        try std.testing.expectError(error.InvalidSessionLog, loadById(a, io, dir, "bad"));
+        try std.testing.expectEqual(@as(?[]const u8, null), try latestSessionId(a, io, dir));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.jsonl", .data = user ++ answer ++ "\n" });
+    try std.testing.expectEqualStrings("ok", (try latestSessionId(a, io, dir)).?);
+}
+
+test "session: oversize writes preserve the previous transcript and clean up staging files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const gpa = std.testing.allocator;
+    var sess = Session.init("keep");
+    defer sess.deinit(gpa);
+    try sess.append(gpa, .user, "hello");
+    try sess.append(gpa, .assistant, "saved");
+    try sess.persist(io, dir);
+
+    try sess.append(gpa, .user, "next");
+    try std.testing.expectError(error.InvalidSessionLog, sess.persist(io, dir));
+    const huge = try gpa.alloc(u8, max_session_jsonl_bytes);
+    defer gpa.free(huge);
+    @memset(huge, 'x');
+    try sess.append(gpa, .assistant, huge);
+    try std.testing.expectError(error.SessionTooLarge, sess.persist(io, dir));
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const saved = try loadById(arena.allocator(), io, dir, "keep");
+    try std.testing.expectEqual(@as(usize, 2), saved.messages.len);
+    try std.testing.expectEqualStrings("saved", saved.messages[1].content);
+    var it = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("keep.jsonl", (try it.next(io)).?.name);
+    try std.testing.expect((try it.next(io)) == null);
 }
