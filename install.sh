@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${SCOOT_INSTALL_REPO:-scootship/scoot}"
+REPO="${SCOOT_INSTALL_REPO:-talkincode/scoot}"
 VERSION="${SCOOT_INSTALL_VERSION:-latest}"
 INSTALL_DIR="${SCOOT_INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="${SCOOT_INSTALL_BINARY:-scoot}"

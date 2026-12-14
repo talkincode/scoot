@@ -149,7 +149,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     env:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      HOMEBREW_TAP_REPO: scootship/homebrew-tap
+      HOMEBREW_TAP_REPO: talkincode/homebrew-tap
     steps:
       - name: Download release artifacts
         if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
@@ -163,7 +163,7 @@ jobs:
           set -euo pipefail
           TAG="$GITHUB_REF_NAME"
           VERSION="${TAG#v}"
-          base="https://github.com/scootship/scoot/releases/download/${TAG}"
+          base="https://github.com/talkincode/scoot/releases/download/${TAG}"
 
           sha() {
             local f
@@ -181,7 +181,7 @@ jobs:
           cat > tap/Formula/scoot.rb <<EOF
           class Scoot < Formula
             desc "Fast, <1 MB pure-static local AI agent CLI & TUI in pure Zig"
-            homepage "https://github.com/scootship/scoot"
+            homepage "https://github.com/talkincode/scoot"
             version "${VERSION}"
             license "MIT"
 
@@ -223,7 +223,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     env:
       APT_TAP_TOKEN: ${{ secrets.APT_TAP_TOKEN }}
-      APT_TAP_REPO: scootship/apt-tap
+      APT_TAP_REPO: talkincode/apt-tap
     steps:
       - name: Download release artifacts
         if: ${{ env.APT_TAP_TOKEN != '' }}
@@ -269,7 +269,7 @@ jobs:
               printf 'Priority: optional\n'
               printf 'Architecture: %s\n' "$deb_arch"
               printf 'Maintainer: Jett Wang <jamiesun.net@gmail.com>\n'
-              printf 'Homepage: https://github.com/scootship/scoot\n'
+              printf 'Homepage: https://github.com/talkincode/scoot\n'
               printf '%b\n' "$description"
             } > "$pkgdir/DEBIAN/control"
 
