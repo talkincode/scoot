@@ -55,7 +55,23 @@ jobs:
         run: zig build -Doptimize=ReleaseSmall
 
       - name: CLI smoke
-        run: zig build run -- --version
+        run: |
+          python3 eval/session_smoke.py
+          zig build run -- --version
+
+      - name: Android ARM64 PIE and bionic signal ABI
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          if [[ ! -d "$ANDROID_NDK_HOME" ]]; then
+            if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -f "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/28/libc.so" ]]; then
+              export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+            else
+              sdkmanager="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+              "$sdkmanager" --sdk_root="$ANDROID_HOME" "ndk;28.2.13676358"
+            fi
+          fi
+          make android-arm64
 
   release-smoke:
     name: Release target smoke (${{ matrix.asset }})

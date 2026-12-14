@@ -41,6 +41,12 @@ git diff | ./zig-out/bin/scoot "review these changes"
 ./zig-out/bin/scoot -c "turn that into a commit message"
 ```
 
+## Android ARM64 and scripted sessions
+
+Use `make android-arm64` with Zig 0.17.0 and Android NDK 28.2.13676358 for a bionic PIE executable at `zig-out/android-arm64/bin/scoot`. The Linux musl size and static-linking targets are separate. See [Android builds and the one-shot CLI contract](docs/android.md).
+
+For one-shot prompts, exit status `3` with `SessionSaveFailed` on stderr means the generated answer was printed but the session could not be saved. Preserve the answer and check the previous transcript before continuing. In automation, resume an explicit ID and serialize writes to each session.
+
 ## Multi-Model Profiles
 
 Define multiple backends/models in `~/.scoot/config.toml` and switch live with `/model` (TUI/REPL) or `-m <name>` (CLI):

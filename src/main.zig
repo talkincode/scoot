@@ -267,14 +267,20 @@ pub fn main(init: std.process.Init) !void {
 
     var piped_stdin: ?[]const u8 = null;
     if (!stdin_is_tty) {
-        const raw_in = readAllStdin(arena, io) catch "";
+        const raw_in = readAllStdin(arena, io) catch |err| {
+            try err_out.print("error: cannot read stdin: {s}\n", .{@errorName(err)});
+            die(err_out, 2);
+        };
         const trimmed = std.mem.trim(u8, raw_in, " \t\r\n");
         if (trimmed.len > 0) piped_stdin = trimmed;
     }
 
     if (opts.prompt != null or piped_stdin != null) {
         const goal = try combinePromptAndStdin(arena, opts.prompt, piped_stdin);
-        try runOneShot(out, err_out, gpa, arena, io, env, cfg, opts, goal, stdout_is_tty);
+        runOneShot(out, err_out, gpa, arena, io, env, cfg, opts, goal, stdout_is_tty) catch |err| switch (err) {
+            error.SessionSaveFailed => die(err_out, 3),
+            else => return err,
+        };
         return;
     }
 
@@ -489,6 +495,26 @@ fn prepareSession(
     opts: CliOpts,
     prefix: []const u8,
 ) !PreparedRun {
+    // Validate an explicit binding before resolving credentials or starting MCP.
+    var sess_id: []const u8 = undefined;
+    var loaded_msgs: ?[]scoot.llm.Message = null;
+    if (opts.resume_id) |rid| {
+        const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, rid);
+        sess_id = try gpa.dupe(u8, loaded.id);
+        loaded_msgs = loaded.messages;
+    } else if (opts.continue_last) {
+        if (try scoot.session.latestSessionId(arena, io, cfg.dirs.sessions_dir)) |latest| {
+            const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, latest);
+            sess_id = try gpa.dupe(u8, loaded.id);
+            loaded_msgs = loaded.messages;
+        } else {
+            sess_id = try newSessionId(gpa, io, prefix);
+        }
+    } else {
+        sess_id = try newSessionId(gpa, io, prefix);
+    }
+
+    errdefer gpa.free(sess_id);
     const v_ptr = try arena.create(scoot.vault.Vault);
     v_ptr.* = cfg.loadVault(arena, io, env) catch .{};
 
@@ -511,27 +537,11 @@ fn prepareSession(
         .env = env,
         .vault = v_ptr,
     });
+    errdefer mcp_mgr.deinit();
     try mcp_mgr.connectAll(cfg.mcp.servers);
 
-    var sess_id: []const u8 = undefined;
-    var loaded_msgs: ?[]scoot.llm.Message = null;
-    if (opts.resume_id) |rid| {
-        const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, rid);
-        sess_id = try gpa.dupe(u8, loaded.id);
-        loaded_msgs = loaded.messages;
-    } else if (opts.continue_last) {
-        if (try scoot.session.latestSessionId(arena, io, cfg.dirs.sessions_dir)) |latest| {
-            const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, latest);
-            sess_id = try gpa.dupe(u8, loaded.id);
-            loaded_msgs = loaded.messages;
-        } else {
-            sess_id = try newSessionId(gpa, io, prefix);
-        }
-    } else {
-        sess_id = try newSessionId(gpa, io, prefix);
-    }
-
     var sess = scoot.session.Session.init(sess_id);
+    errdefer sess.deinit(gpa);
     var skill_refs: []const scoot.agent.SkillRef = &.{};
     if (loaded_msgs) |msgs| {
         for (msgs) |m| try sess.appendMessage(gpa, m);
@@ -697,13 +707,18 @@ fn runOneShot(
     };
     defer gpa.free(reply);
 
-    prep.sess.persist(io, cfg.dirs.sessions_dir) catch {};
+    // Preserve generated text even when the new context could not be committed.
+    const saved = prep.sess.persist(io, cfg.dirs.sessions_dir);
     if (printer.printed_content) {
         if (reply.len == 0 or reply[reply.len - 1] != '\n') try out.writeByte('\n');
     } else {
         try out.print("{s}\n", .{reply});
     }
     try out.flush();
+    saved catch |err| {
+        try err_out.print("error: SessionSaveFailed ({s})\n", .{@errorName(err)});
+        return error.SessionSaveFailed;
+    };
     if ((opts.show_usage or opts.trace) and ag.usage.has_usage) {
         const u = ag.usage;
         try err_out.print(
