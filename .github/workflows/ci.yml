@@ -64,7 +64,12 @@ jobs:
           set -euo pipefail
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           if [[ ! -d "$ANDROID_NDK_HOME" ]]; then
-            sdkmanager "ndk;28.2.13676358"
+            if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -f "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/28/libc.so" ]]; then
+              export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+            else
+              sdkmanager="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+              "$sdkmanager" --sdk_root="$ANDROID_HOME" "ndk;28.2.13676358"
+            fi
           fi
           make android-arm64
 
