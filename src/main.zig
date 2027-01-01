@@ -634,15 +634,12 @@ fn prepareSession(
 
     var sess = scoot.session.Session.init(sess_id);
     errdefer sess.deinit(gpa);
-    var skill_refs: []const scoot.agent.SkillRef = &.{};
     sess.turn = turn;
     turn.file = null;
     if (saved) |loaded| {
         try sess.restore(gpa, loaded);
-        skill_refs = discoverSkillsOnly(arena, io, cfg);
     } else {
         try sess.append(gpa, .system, scoot.agent.system_prompt);
-        skill_refs = injectSkills(gpa, arena, io, cfg, &sess);
         if (v_ptr.count() > 0) {
             if (v_ptr.formatContextManifest(arena)) |vm| {
                 if (vm.len > 0) try sess.append(gpa, .system, vm);
@@ -659,7 +656,7 @@ fn prepareSession(
         .vault = v_ptr,
         .mcp_mgr = mcp_mgr,
         .sess = sess,
-        .skills = skill_refs,
+        .skills = if (note == null) cfg.discoverSkills(arena, io) else &.{},
     };
 }
 
@@ -1139,10 +1136,7 @@ fn runDoctor(out: *Io.Writer, arena: std.mem.Allocator, io: Io, env: *const std.
     } else |err| {
         try out.print("  token:    none ({s}; fine for local unauthenticated backends)\n", .{@errorName(err)});
     }
-    const paths = try cfg.skillPaths(arena, io);
-    var reg: scoot.skill.Registry = .{};
-    reg.discoverAll(arena, io, paths) catch {};
-    try out.print("  skills:   {d} discovered\n", .{reg.count()});
+    try out.print("  skills:   {d} discovered\n", .{cfg.discoverSkills(arena, io).len});
     try out.print("  mcp:      {d} server(s) configured\n", .{cfg.mcp.servers.len});
     if (cfg.loadVault(arena, io, env)) |v| {
         try out.print("  vault:    {d} secret(s) stored\n", .{v.count()});
@@ -1183,12 +1177,10 @@ fn printModels(out: *Io.Writer, cfg: scoot.config.Config) !void {
 }
 
 fn printSkills(out: *Io.Writer, arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config) !void {
-    const paths = try cfg.skillPaths(arena, io);
-    var reg: scoot.skill.Registry = .{};
-    try reg.discoverAll(arena, io, paths);
-    try out.print("Discovered {d} skills:\n", .{reg.count()});
-    for (reg.skills.items) |s| {
-        try out.print("  - {s}: {s}\n    {s}\n", .{ s.name, s.description, s.dir });
+    const skills = cfg.discoverSkills(arena, io);
+    try out.print("Discovered {d} skills:\n", .{skills.len});
+    for (skills) |s| {
+        try out.print("  - {s}{s}: {s}\n    {s}\n", .{ s.name, if (s.manual) " (manual)" else "", s.description, s.dir });
     }
 }
 
@@ -1423,9 +1415,16 @@ fn serveRunEvent(ctx: *anyopaque, ev: scoot.agent.RunEvent) void {
 }
 
 const ServeRequest = struct {
-    id: ?std.json.Value = null,
-    method: []const u8 = "",
-    params: ?std.json.Value = null,
+    method: []const u8,
+    params: ?std.json.Value,
+
+    fn parse(arena: std.mem.Allocator, line: []const u8) !ServeRequest {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        if (value != .object) return error.InvalidRequest;
+        const method = value.object.get("method") orelse std.json.Value{ .string = "" };
+        if (method != .string) return error.InvalidRequest;
+        return .{ .method = method.string, .params = value.object.get("params") };
+    }
 
     fn param(self: *const ServeRequest, key: []const u8) std.json.Value {
         const p = self.params orelse return .null;
@@ -1439,15 +1438,49 @@ const ServeRequest = struct {
     }
 };
 
-const ServeSteering = struct {
+const ServeInteraction = struct {
     partial: bool = false,
     io: Io,
     in: *Io.Reader,
     out: *Io.Writer,
 
+    fn started(ctx: *anyopaque, sid: []const u8) !void {
+        const self: *ServeInteraction = @ptrCast(@alignCast(ctx));
+        try self.out.print("{{\"event\":\"session\",\"session_id\":\"{s}\"}}\n", .{sid});
+        try self.out.flush();
+    }
+
+    fn progress(ctx: *anyopaque, turn: u32, elapsed_ms: u64, count: usize) void {
+        const self: *ServeInteraction = @ptrCast(@alignCast(ctx));
+        self.out.print("{{\"event\":\"progress\",\"turn\":{d},\"elapsed_ms\":{d},\"tool_results\":{d}}}\n", .{ turn, elapsed_ms, count }) catch return;
+        self.out.flush() catch {};
+    }
+
+    fn ask(ctx: *anyopaque, arena: std.mem.Allocator, id: []const u8, question: []const u8, deadline: ?Io.Clock.Timestamp) anyerror!?[]const u8 {
+        const self: *ServeInteraction = @ptrCast(@alignCast(ctx));
+        try self.out.print("{{\"event\":\"question\",\"id\":\"{s}\",\"question\":", .{id});
+        try scoot.jsonio.writeString(self.out, question);
+        try self.out.writeAll("}\n");
+        const req = try self.control(arena, deadline);
+        const key = req.param("id");
+        if (key != .string or !eql(key.string, id)) return error.InvalidAnswer;
+        if (eql(req.method, "skip")) return null;
+        const text = req.param("text");
+        if (!eql(req.method, "answer") or text != .string) return error.InvalidAnswer;
+        return text.string;
+    }
+
     fn read(ctx: *anyopaque, arena: std.mem.Allocator, turn: u32, deadline: ?Io.Clock.Timestamp) anyerror!?[]const u8 {
-        const self: *ServeSteering = @ptrCast(@alignCast(ctx));
+        const self: *ServeInteraction = @ptrCast(@alignCast(ctx));
         try self.out.print("{{\"event\":\"steer\",\"turn\":{d}}}\n", .{turn});
+        const req = try self.control(arena, deadline);
+        if (eql(req.method, "continue")) return null;
+        const text = req.param("text");
+        if (!eql(req.method, "steer") or text != .string) return error.InvalidSteering;
+        return text.string;
+    }
+
+    fn control(self: *ServeInteraction, arena: std.mem.Allocator, deadline: ?Io.Clock.Timestamp) !ServeRequest {
         try self.out.flush();
         // The reader may already hold a reply or a partial line. Poll only
         // for new bytes and keep the original task deadline across reads.
@@ -1465,12 +1498,9 @@ const ServeSteering = struct {
             self.in.fillMore() catch return error.Cancelled;
         }
         const line = try readLine(self.in) orelse return error.Cancelled;
-        const req = std.json.parseFromSliceLeaky(ServeRequest, arena, line, .{ .ignore_unknown_fields = true }) catch return error.InvalidSteering;
+        const req = ServeRequest.parse(arena, line) catch return error.InvalidSteering;
         if (eql(req.method, "cancel")) return error.Cancelled;
-        if (eql(req.method, "continue")) return null;
-        const text = req.param("text");
-        if (!eql(req.method, "steer") or text != .string) return error.InvalidSteering;
-        return text.string;
+        return req;
     }
 };
 
@@ -1505,14 +1535,17 @@ fn runServe(
         defer req_arena_state.deinit();
         const ra = req_arena_state.allocator();
 
-        const req = std.json.parseFromSliceLeaky(ServeRequest, ra, line, .{ .ignore_unknown_fields = true }) catch {
+        const req = ServeRequest.parse(ra, line) catch {
             try out.writeAll("{\"ok\":false,\"error\":\"bad_json\"}\n");
             try out.flush();
             continue;
         };
         if (eql(req.method, "run")) {
             const goal = req.param("goal");
-            var steering = ServeSteering{ .io = io, .in = &ir.interface, .out = out };
+            var input = ServeInteraction{ .io = io, .in = &ir.interface, .out = out };
+            var info: scoot.api.RunInfo = .{};
+            if (req.enabled("session")) info.started = .{ .ctx = &input, .emitFn = ServeInteraction.started };
+            const detailed = info.started != null or req.enabled("steer") or req.enabled("events") or req.enabled("questions") or req.enabled("progress");
             const sink = scoot.agent.EventSink{ .ctx = out, .emitFn = serveEvent, .runFn = serveRunEvent };
             if (goal != .string) {
                 try out.writeAll("{\"ok\":false,\"error\":\"missing_goal\"}\n");
@@ -1521,7 +1554,10 @@ fn runServe(
                 // Progress metadata needs no SSE support from the backend.
                 .stream = false,
                 .event_sink = if (req.enabled("events")) &sink else null,
-                .steering = if (req.enabled("steer")) .{ .ctx = &steering, .readFn = ServeSteering.read } else null,
+                .info = if (detailed) &info else null,
+                .steering = if (req.enabled("steer")) .{ .ctx = &input, .readFn = ServeInteraction.read } else null,
+                .questions = if (req.enabled("questions")) .{ .ctx = &input, .askFn = ServeInteraction.ask } else null,
+                .progress = if (req.enabled("progress")) .{ .ctx = &input, .reportFn = ServeInteraction.progress } else null,
             })) |res| {
                 try out.writeAll("{\"ok\":true,\"session_id\":");
                 try scoot.jsonio.writeString(out, res.session_id);
@@ -1529,9 +1565,15 @@ fn runServe(
                 try scoot.jsonio.writeString(out, res.reply);
                 try out.writeAll("}\n");
             } else |err| {
-                try out.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+                try out.print("{{\"ok\":false,\"error\":\"{s}\"", .{@errorName(err)});
+                if (info.session_id.len != 0) {
+                    try out.print(",\"session_id\":\"{s}\",\"recovery_required\":{s}", .{
+                        info.session_id, if (info.recovery_required) |pending| if (pending) "true" else "false" else "null",
+                    });
+                }
+                try out.writeAll("}\n");
             }
-            if (steering.partial) return out.flush();
+            if (input.partial) return out.flush();
         } else if (eql(req.method, "session.list")) {
             if (scoot.session.list(ra, io, cfg.dirs.sessions_dir)) |list| {
                 try out.print("{{\"ok\":true,\"count\":{d}}}\n", .{list.len});
@@ -1556,30 +1598,6 @@ fn combinePromptAndStdin(arena: std.mem.Allocator, prompt: ?[]const u8, stdin_da
         return std.fmt.allocPrint(arena, "{s}\n\n<stdin>\n{s}\n</stdin>", .{ prompt.?, stdin_data.? });
     }
     return prompt orelse stdin_data.?;
-}
-
-fn discoverSkillsOnly(arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config) []const scoot.agent.SkillRef {
-    if (!cfg.skills.enabled) return &.{};
-    const paths = cfg.skillPaths(arena, io) catch return &.{};
-    var reg: scoot.skill.Registry = .{};
-    reg.discoverAll(arena, io, paths) catch return &.{};
-    var refs: std.ArrayList(scoot.agent.SkillRef) = .empty;
-    for (reg.skills.items) |s| refs.append(arena, .{ .name = s.name, .dir = s.dir }) catch return &.{};
-    return refs.items;
-}
-
-fn injectSkills(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config, sess: *scoot.session.Session) []const scoot.agent.SkillRef {
-    if (!cfg.skills.enabled) return &.{};
-    const paths = cfg.skillPaths(arena, io) catch return &.{};
-    var reg: scoot.skill.Registry = .{};
-    reg.discoverAll(arena, io, paths) catch return &.{};
-    if (reg.count() == 0) return &.{};
-    if (reg.manifest(arena)) |manifest| {
-        sess.append(gpa, .system, manifest) catch {};
-    } else |_| {}
-    var refs: std.ArrayList(scoot.agent.SkillRef) = .empty;
-    for (reg.skills.items) |s| refs.append(arena, .{ .name = s.name, .dir = s.dir }) catch return &.{};
-    return refs.items;
 }
 
 fn readLine(in: *Io.Reader) !?[]const u8 {

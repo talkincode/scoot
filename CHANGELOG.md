@@ -14,6 +14,17 @@ heading when cutting a release.
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in, ID-linked questions, bounded progress notices and early session IDs for hosts. Interactive failures include journal status.
+- Added single-task manual skills, multiline paste and redacted command failure summaries in the TUI.
+- Added snapshot budgets and explicit partial coverage to Git review, plus paired binary comparisons to the local evaluation runner.
+
+### Fixed
+
+- Blocked tool batches on structured refusals and made running terminal tasks interruptible with Ctrl-C.
+- Refreshed skill lists on resume, kept budget notes stable across steering, and protected active goals under context pressure. Recognized additional context overflow codes and empty streaming keepalives.
+
 ### Changed
 
 - Migrated the repository from `scootship/scoot` to the

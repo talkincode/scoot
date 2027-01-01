@@ -2,6 +2,7 @@
 """Record a task-local Git diff and replay metadata without executing tools."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -11,21 +12,41 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
-def git(cwd, *args, stdout=subprocess.PIPE, allowed=(0,)):
+def git(cwd, *args, patch=None, budget=None, allowed=(0,)):
     # Use plumbing that never stages files, runs clean filters or refreshes the
     # real index. Disable external helpers even in the caller's Git config.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     # Preserve standard ignore rules, including users' core.excludesFile.
     env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ATTR_NOSYSTEM="1")
-    result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                             "-c", "core.hooksPath=" + os.devnull, *args],
-                            cwd=cwd, env=env, stdout=stdout)
-    if result.returncode not in allowed:
-        raise ValueError(f"Git {args[0]} failed")
-    return result.stdout
+    cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+           "-c", "core.hooksPath=" + os.devnull, *args]
+    with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE) as proc:
+        if patch is None:
+            data = proc.stdout.read()
+        else:
+            # Diff headers and line prefixes can expand the output. Never
+            # leave a partial patch that looks like a complete task diff.
+            data = None
+            try:
+                while chunk := proc.stdout.read(1 << 20):
+                    budget.space(cwd, len(chunk))
+                    if patch.write(chunk) != len(chunk):
+                        raise Omitted("free_space")
+                patch.flush()
+            except (Omitted, OSError) as exc:
+                proc.kill()
+                if isinstance(exc, OSError) and exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                patch.truncate(0)
+                raise Omitted("free_space") from exc
+        if proc.wait() not in allowed:
+            raise ValueError(f"Git {args[0]} failed")
+        return data
 
 
 def entries(data):
@@ -42,48 +63,104 @@ def entries(data):
     return files
 
 
-def capture(root, name, dest, algorithm):
-    # A tracked directory may have become a symlink during the task. Never
-    # follow it while reading deleted paths or snapshotting new files.
+class Omitted(Exception):
+    """The task can run, but neither side of this path is safe to compare."""
+
+
+@dataclass
+class Budget:
+    max_file_bytes: int = 10 << 20
+    max_total_bytes: int = 100 << 20
+    min_free_bytes: int = 64 << 20
+    reserved: int = 0
+    omitted: dict = field(default_factory=dict)
+
+    def space(self, dest, size):
+        if shutil.disk_usage(dest).free < self.min_free_bytes + size:
+            raise Omitted("free_space")
+
+    def reserve(self, dest, size):
+        # Use apparent bytes. Sparse files can expand to their full size.
+        if size > self.max_file_bytes:
+            raise Omitted("file_limit")
+        if self.reserved + size > self.max_total_bytes:
+            raise Omitted("total_limit")
+        self.space(dest, size)
+        self.reserved += size
+
+
+@contextmanager
+def parent(root, name, create=False):
+    # Resolve both worktree and snapshot parents without following a symlink.
     parts = name.split("/")
     if any(p in ("", ".", "..", ".git") for p in parts):
         raise ValueError("unsafe Git path")
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in parts[:-1]:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=directory)
             new = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             os.close(directory)
             directory = new
-        leaf = parts[-1]
-        info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
-        target = dest / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if stat.S_ISLNK(info.st_mode):
-            link = os.readlink(leaf, dir_fd=directory)
-            target.symlink_to(link)
-            data = os.fsencode(link)
-            return b"120000", algorithm(b"blob %d\0" % len(data) + data).hexdigest().encode()
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+        yield directory, parts[-1]
     finally:
         os.close(directory)
-    with os.fdopen(fd, "rb") as src, target.open("xb") as dst:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("file type changed during capture")
-        digest = algorithm(b"blob %d\0" % info.st_size)
-        while chunk := src.read(1 << 20):
-            digest.update(chunk)
-            dst.write(chunk)
-        executable = info.st_mode & stat.S_IXUSR
-        os.fchmod(dst.fileno(), 0o700 if executable else 0o600)
+
+
+def remove_copy(dest, name):
+    with suppress(FileNotFoundError):
+        with parent(dest, name) as (directory, leaf):
+            os.unlink(leaf, dir_fd=directory)
+
+
+def capture(root, name, dest, algorithm, budget):
+    try:
+        with parent(root, name) as (directory, leaf):
+            info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                link = os.readlink(leaf, dir_fd=directory)
+                data = os.fsencode(link)
+                budget.reserve(dest, len(data))
+                with parent(dest, name, create=True) as (out, leaf):
+                    os.symlink(link, leaf, dir_fd=out)
+                return b"120000", algorithm(b"blob %d\0" % len(data) + data).hexdigest().encode()
+            if not stat.S_ISREG(info.st_mode):
+                raise Omitted("not_regular")
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    with os.fdopen(fd, "rb", buffering=0) as src:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+            raise Omitted("changed_during_capture")
+        remaining = opened.st_size
+        budget.reserve(dest, remaining)
+        digest = algorithm(b"blob %d\0" % remaining)
+        executable = opened.st_mode & stat.S_IXUSR
+        with parent(dest, name, create=True) as (out, leaf):
+            target = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o700 if executable else 0o600, dir_fd=out)
+        with os.fdopen(target, "wb") as dst:
+            while remaining:
+                chunk = src.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise Omitted("changed_during_capture")
+                budget.space(dest, len(chunk))
+                digest.update(chunk)
+                dst.write(chunk)
+                remaining -= len(chunk)
+            end = os.fstat(fd)
+            if end.st_size != opened.st_size or end.st_mtime_ns != opened.st_mtime_ns:
+                raise Omitted("changed_during_capture")
+            os.fchmod(dst.fileno(), 0o700 if executable else 0o600)
     return (b"100755" if executable else b"100644"), digest.hexdigest().encode()
 
 
-def snapshot(root, dest, previous=()):
+def snapshot(root, dest, budget, side, previous=()):
     dest.mkdir()
     head = git(root, "rev-parse", "--quiet", "--verify", "HEAD", allowed=(0, 1)).strip()
     base = entries(git(root, "ls-tree", "-rz", head)) if head else {}
@@ -93,8 +170,15 @@ def snapshot(root, dest, previous=()):
     paths.update(os.fsdecode(n) for n in others if n and not n.endswith(b"/"))
     algorithm = hashlib.sha256 if git(root, "rev-parse", "--show-object-format").strip() == b"sha256" else hashlib.sha1
     files = {}
-    for name in sorted(paths):
-        value = capture(root, name, dest, algorithm)
+    for name in sorted(paths - budget.omitted.keys()):
+        try:
+            value = capture(root, name, dest, algorithm, budget)
+        except (Omitted, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
+            remove_copy(dest, name)
+            budget.omitted[name] = (side, str(exc) if isinstance(exc, Omitted) else "free_space")
+            continue
         if value is not None:
             files[name] = value
     return head.decode() or None, base, index, files
@@ -108,7 +192,7 @@ def change(old, new):
 
 # Never retain a reply, prompt text, call ID or arbitrary provider field.
 TOOLS = set("bash file_read file_write file_edit grep glob outline http_request skill recall context_status "
-            "context_pin context_compact mcp_search mcp_describe mcp_call".split())
+            "context_pin context_compact request_user_input mcp_search mcp_describe mcp_call".split())
 NUMBERS = {"turn", "prompt", "completion", "cached", "total", "used_bytes", "wait_ms",
            "seq", "bytes", "code", "total_tokens", "compactions"}
 FLAGS = {"usage_complete", "cached_known", "may_write"}
@@ -124,6 +208,10 @@ def metadata(raw):
     kind = item.get("event") if isinstance(item, dict) else None
     if isinstance(item, dict) and ("ok" in item or "reply" in item):
         return None
+    if kind == "question":
+        return {"event": kind}
+    if kind == "progress":
+        return {"event": kind, **{k: item[k] for k in ("turn", "tool_results") if type(item.get(k)) is int}}
     if kind == "steer":
         turn = item.get("turn")
         return {"event": "steer", "turn": turn} if type(turn) is int else None
@@ -167,16 +255,17 @@ def run(command, serve_events, emit):
         return 130
 
 
-def record(bundle, command, serve_events):
+def record(bundle, command, serve_events, budget):
     root = Path(os.fsdecode(git(None, "rev-parse", "--show-toplevel")[:-1])).resolve()
     if bundle == root or root in bundle.parents:
         raise ValueError("choose a new review directory outside the worktree")
     bundle.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=bundle) as tmp, \
-            (bundle / "events.jsonl").open("x") as log, (bundle / "changes.diff").open("xb") as patch:
+            (bundle / "events.jsonl").open("x") as log, (bundle / "changes.diff").open("xb", buffering=0) as patch:
         os.fchmod(log.fileno(), 0o600)
         os.fchmod(patch.fileno(), 0o600)
-        head, base, index, before = snapshot(root, Path(tmp) / "a")
+        a, b = Path(tmp) / "a", Path(tmp) / "b"
+        head, base, index, before = snapshot(root, a, budget, "before")
         start = time.monotonic()
 
         def emit(**fields):
@@ -185,23 +274,37 @@ def record(bundle, command, serve_events):
 
         emit(event="start", head=head)
         existing = {}
-        for name in sorted(base.keys() | index.keys() | before.keys()):
+        for name in sorted((base.keys() | index.keys() | before.keys()) - budget.omitted.keys()):
             x = change(base.get(name), index.get(name))
             y = change(index.get(name), before.get(name))
             if x + y != "  ":
                 existing[name] = "??" if x == " " and y == "A" else x + y
                 emit(event="existing", path=name, state=existing[name])
         code = run(command, serve_events, emit)
-        new_head, _, _, after = snapshot(root, Path(tmp) / "b", before)
+        new_head, _, _, after = snapshot(root, b, budget, "after", before)
+        for name, (side, reason) in sorted(budget.omitted.items()):
+            if name in before:
+                remove_copy(a, name)
+                del before[name]
+            emit(event="omitted", path=name, side=side, reason=reason)
         count = 0
         for name in sorted(before.keys() | after.keys()):
             delta = change(before.get(name), after.get(name))
             if delta != " ":
                 emit(event="change", path=name, state=delta, before=existing.get(name, "  "))
                 count += 1
-        git(tmp, "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color",
-            "--no-renames", "--no-prefix", "--", "a", "b", stdout=patch, allowed=(0, 1))
-        emit(event="finish", head=new_head, exit_code=code, changed=count)
+        patch_complete = True
+        try:
+            git(tmp, "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color",
+                "--no-renames", "--no-prefix", "--", "a", "b", patch=patch, budget=budget, allowed=(0, 1))
+        except Omitted as exc:
+            patch_complete = False
+            emit(event="omitted", side="diff", reason=str(exc))
+        complete = not budget.omitted and patch_complete
+        emit(event="finish", head=new_head, exit_code=code, changed=count, complete=complete,
+             omitted=len(budget.omitted), snapshot_bytes=budget.reserved)
+        if not complete:
+            print("Review incomplete. See omitted entries in events.jsonl.", file=sys.stderr)
         return code
 
 
@@ -223,6 +326,12 @@ def main():
     sub = cli.add_subparsers(dest="action", required=True)
     capture_cmd = sub.add_parser("record", help="record DIR -- command [args] in a Git worktree")
     capture_cmd.add_argument("--serve-events", action="store_true", help="forward JSONL and record safe serve metadata")
+    capture_cmd.add_argument("--max-file-bytes", type=int, default=Budget.max_file_bytes,
+                             help="maximum logical bytes per file (default 10 MiB)")
+    capture_cmd.add_argument("--max-total-bytes", type=int, default=Budget.max_total_bytes,
+                             help="combined snapshot byte budget (default 100 MiB)")
+    capture_cmd.add_argument("--min-free-bytes", type=int, default=Budget.min_free_bytes,
+                             help="free bytes to leave on the bundle volume (default 64 MiB)")
     capture_cmd.add_argument("directory", type=Path, help="new private directory outside the worktree")
     capture_cmd.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("diff", help="print the saved task diff").add_argument("directory", type=Path)
@@ -235,7 +344,10 @@ def main():
     if args.action == "record":
         if not args.command:
             cli.error("supply a command to run")
-        return record(bundle, args.command, args.serve_events)
+        if min(args.max_file_bytes, args.max_total_bytes, args.min_free_bytes) < 0:
+            cli.error("review limits must be non-negative")
+        return record(bundle, args.command, args.serve_events,
+                      Budget(args.max_file_bytes, args.max_total_bytes, args.min_free_bytes))
     show(bundle, "changes.diff" if args.action == "diff" else "events.jsonl")
 
 

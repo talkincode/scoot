@@ -5,6 +5,46 @@
 //! "run forever".
 const std = @import("std");
 
+/// Owned by one run. A blocking operation hands polling to its timer and
+/// joins the timer before touching the token (or its input queue) again.
+pub const Cancellation = struct {
+    ctx: *anyopaque,
+    pollFn: *const fn (*anyopaque) bool,
+    requested: bool = false,
+    deadline: ?std.Io.Clock.Timestamp = null,
+};
+
+pub fn checkCancel(cancel: ?*Cancellation) error{Cancelled}!void {
+    if (cancel) |c| {
+        if (c.requested or c.pollFn(c.ctx)) {
+            c.requested = true;
+            return error.Cancelled;
+        }
+    }
+}
+
+fn waitUntil(io: std.Io, end: std.Io.Clock.Timestamp, cancel: ?*Cancellation) !void {
+    if (cancel == null) return end.wait(io);
+    while (true) {
+        try checkCancel(cancel);
+        const ns = end.durationFromNow(io).raw.nanoseconds;
+        if (ns <= 0) return;
+        try io.sleep(.fromNanoseconds(@min(ns, 40 * std.time.ns_per_ms)), .awake);
+    }
+}
+
+pub fn delay(io: std.Io, ms: u64, cancel: ?*Cancellation) !void {
+    try waitUntil(io, .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) }), cancel);
+}
+
+pub fn sleepUntil(io: std.Io, end: std.Io.Clock.Timestamp, cancel: ?*Cancellation) void {
+    waitUntil(io, end, cancel) catch {};
+}
+
+pub fn sleepFor(io: std.Io, ms: u64, cancel: ?*Cancellation) void {
+    delay(io, ms, cancel) catch {};
+}
+
 pub fn effectiveTimeoutMs(timeout_ms: u64, default_timeout_ms: u64) u64 {
     return if (timeout_ms == 0) default_timeout_ms else timeout_ms;
 }
@@ -40,14 +80,14 @@ fn writeStreamingAllAttempt(io: std.Io, file: std.Io.File, input: []const u8) St
 /// Writes a complete stdin payload under a hard deadline. If async task setup is
 /// unavailable, fail closed instead of falling back to a potentially unbounded
 /// blocking write.
-pub fn writeStreamingAllWithTimeout(io: std.Io, file: std.Io.File, input: []const u8, timeout_ms: u64) !void {
+pub fn writeStreamingAllWithTimeout(io: std.Io, file: std.Io.File, input: []const u8, timeout_ms: u64, cancel: ?*Cancellation) !void {
     if (timeout_ms == 0) return error.TimeoutRequired;
 
     const Outcome = union(enum) { done: StdinWriteAttempt, timed_out: void };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
     sel.concurrent(.done, writeStreamingAllAttempt, .{ io, file, input }) catch |err| return err;
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, timeout_ms }) catch |err| {
+    sel.concurrent(.timed_out, sleepFor, .{ io, timeout_ms, cancel }) catch |err| {
         sel.cancelDiscard();
         return err;
     };
@@ -57,6 +97,7 @@ pub fn writeStreamingAllWithTimeout(io: std.Io, file: std.Io.File, input: []cons
         return err;
     };
     sel.cancelDiscard();
+    try checkCancel(cancel);
     return switch (winner) {
         .done => |r| switch (r) {
             .ok => {},
@@ -64,14 +105,6 @@ pub fn writeStreamingAllWithTimeout(io: std.Io, file: std.Io.File, input: []cons
         },
         .timed_out => error.Timeout,
     };
-}
-
-fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
-    const d: std.Io.Clock.Duration = .{
-        .raw = std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)),
-        .clock = .awake,
-    };
-    d.sleep(io) catch {};
 }
 
 test "effectiveTimeoutMs treats 0 as module default" {

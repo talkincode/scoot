@@ -33,6 +33,7 @@ pub const Response = struct {
 };
 
 pub const Options = struct {
+    cancellation: ?*proc.Cancellation = null,
     /// Hard timeout in milliseconds. 0 means use the module default.
     timeout_ms: u64 = default_timeout_ms,
     /// Optional absolute PEM CA bundle path; null uses system root scanning.
@@ -65,7 +66,7 @@ pub fn request(
         return .{ .err = @errorName(err) };
     };
     // Timed sleeper wins when the request times out.
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, effective_timeout_ms }) catch |err| {
+    sel.concurrent(.timed_out, proc.sleepFor, .{ io, effective_timeout_ms, opts.cancellation }) catch |err| {
         sel.cancelDiscard();
         return .{ .err = @errorName(err) };
     };
@@ -76,6 +77,7 @@ pub fn request(
     };
     sel.cancelDiscard(); // Cancel and join the loser; timeout interrupts fetch.
 
+    try proc.checkCancel(opts.cancellation);
     return switch (winner) {
         .done => |r| r,
         .timed_out => .{ .timed_out = true },
@@ -118,14 +120,6 @@ fn doFetch(
 }
 
 /// Race sleeper: returns after timeout_ms, or silently returns early on cancel.
-fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
-    const d: std.Io.Clock.Duration = .{
-        .raw = std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)),
-        .clock = .awake,
-    };
-    d.sleep(io) catch {};
-}
-
 fn httpMethod(m: Method) std.http.Method {
     return switch (m) {
         .GET => .GET,

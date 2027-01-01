@@ -58,6 +58,7 @@ pub const StreamSink = struct {
 };
 
 pub const ChatOptions = struct {
+    cancellation: ?*proc.Cancellation = null,
     tools: []const ToolDef = &.{},
     temperature: ?f64 = null,
     stream: bool = true,
@@ -428,10 +429,12 @@ pub const Client = struct {
             "";
 
         const fetched = while (true) {
+            try proc.checkCancel(opts.cancellation);
             const deadline = retry.deadline.?;
             if (deadline.durationFromNow(self.io).raw.nanoseconds <= 0)
                 break FetchOutcome{ .timed_out = true };
             const result = executeWithTimeout(arena, self.io, &http_client, url, body, has_key, auth, opts, messages, deadline);
+            try proc.checkCancel(opts.cancellation);
             // Only non-2xx HTTP responses read before any stream parser runs
             // can be retried. A broken stream or lost response is final.
             if (result.err != null or result.timed_out or result.status < 400) break result;
@@ -451,12 +454,12 @@ pub const Client = struct {
                     if (opts.remaining_tokens != null) opts.stream = false;
                     body = try buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body);
                     opts.notifyRetry(.{ .reason = .stream_options, .wait_ms = wait_ms });
-                    if (wait_ms > 0) try self.io.sleep(.fromMilliseconds(wait_ms), .awake);
+                    if (wait_ms > 0) try proc.delay(self.io, wait_ms, opts.cancellation);
                 },
                 .transient => {
                     const ms = retry.delay(self.io, result.retry_after) orelse break result;
                     opts.notifyRetry(.{ .reason = if (result.status == 429) .rate_limit else .server_error, .wait_ms = ms });
-                    try self.io.sleep(.fromMilliseconds(ms), .awake);
+                    try proc.delay(self.io, ms, opts.cancellation);
                 },
             }
         };
@@ -547,7 +550,10 @@ fn classifyFailure(arena: std.mem.Allocator, status: u16, raw: []const u8) Failu
         if (accountError(field.string)) return .terminal;
         // An oversized HTTP body or a quoted error in prose alone does not
         // establish that the model context was exceeded.
-        if (!std.mem.eql(u8, key, "message") and std.mem.eql(u8, field.string, "context_length_exceeded"))
+        if (!std.mem.eql(u8, key, "message") and
+            (std.mem.eql(u8, field.string, "context_length_exceeded") or
+                std.mem.eql(u8, field.string, "context_window_exceeded") or
+                std.mem.eql(u8, field.string, "model_context_window_exceeded")))
             return if (fallback == .terminal) .context else .terminal;
     }
     if ((status == 400 or status == 422) and rejectsStreamOptions(detail.object)) return .stream_options;
@@ -599,7 +605,7 @@ fn executeWithTimeout(
     sel.concurrent(.done, doChatRequest, .{ arena, http_client, url, body, has_key, auth, opts, history }) catch |err| {
         return .{ .err = @errorName(err) };
     };
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, deadline }) catch |err| {
+    sel.concurrent(.timed_out, proc.sleepUntil, .{ io, deadline, opts.cancellation }) catch |err| {
         sel.cancelDiscard();
         return .{ .err = @errorName(err) };
     };
@@ -692,10 +698,6 @@ fn doChatRequest(
         }
     }
     return .{ .status = status, .completion = comp };
-}
-
-fn sleepDeadline(io: std.Io, deadline: std.Io.Clock.Timestamp) void {
-    deadline.wait(io) catch {};
 }
 
 /// Builds a Chat Completions JSON request body.
@@ -943,8 +945,18 @@ const SseAccumulator = struct {
             const parsed_u = parseUsageValue(uv);
             if (parsed_u.has_usage) self.usage = parsed_u;
         }
-        const choices = parsed.object.get("choices") orelse return false;
-        if (choices == .array and choices.array.items.len == 0) return false; // usage-only tail
+        if (hasRefusal(parsed.object)) self.refused = true;
+        const choices = parsed.object.get("choices") orelse std.json.Value.null;
+        // Null choice keepalives can carry usage, even after finish_reason.
+        // Never skip an error, action, truncation or multiple candidates.
+        if (choices == .null or (choices == .array and (choices.array.items.len == 0 or
+            (choices.array.items.len == 1 and choices.array.items[0] == .null))))
+        {
+            for ([_][]const u8{ "delta", "message", "finish_reason", "tool_calls", "function_call", "refusal", "content" }) |key| {
+                if (parsed.object.get(key)) |v| if (v != .null) return error.MalformedResponse;
+            }
+            return false;
+        }
         const choice = try singleChoice(choices);
         // A later frame must not overwrite a truncation or add tools to a
         // finished reply. Metadata and usage-only frames returned above.
@@ -954,6 +966,7 @@ const SseAccumulator = struct {
             if (fr != .null and fr != .string) return error.MalformedResponse;
             if (fr == .string and fr.string.len > 0) self.finish_reason = fr.string;
         }
+        if (hasRefusal(choice)) self.refused = true;
         const delta_val = choice.get("delta") orelse return false;
         if (delta_val != .object) return false;
         const delta = delta_val.object;
@@ -1189,7 +1202,7 @@ fn parseJsonResponse(arena: std.mem.Allocator, body: []const u8, history: []cons
         .content = content,
         .reasoning = reasoning,
         .tool_calls = calls.items,
-        .finish_reason = if (hasRefusal(msg)) "refusal" else reason.string,
+        .finish_reason = if (hasRefusal(msg) or hasRefusal(choice) or hasRefusal(parsed.object)) "refusal" else reason.string,
         .id = id,
         .usage = usage,
     };
@@ -1198,8 +1211,18 @@ fn parseJsonResponse(arena: std.mem.Allocator, body: []const u8, history: []cons
 }
 
 fn hasRefusal(obj: std.json.ObjectMap) bool {
+    // Some adapters wrap refusals as typed content parts.
+    if (obj.get("content")) |content| {
+        if (content == .array) for (content.array.items) |part| {
+            if (part != .object) continue;
+            const kind = part.object.get("type") orelse continue;
+            if (kind == .string and std.mem.eql(u8, kind.string, "refusal")) return true;
+        };
+    }
     const v = obj.get("refusal") orelse return false;
-    return v == .string and v.string.len > 0;
+    // Gateways also use objects or arrays. Never interpret an unfamiliar
+    // refusal payload as permission to dispatch accompanying calls.
+    return v != .null and (v != .string or v.string.len != 0);
 }
 
 fn jsonU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {

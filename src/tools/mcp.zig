@@ -65,6 +65,7 @@ pub const Server = struct {
 };
 
 pub const Options = struct {
+    cancellation: ?*proc.Cancellation = null,
     timeout_ms: u64 = default_timeout_ms,
     ca_file: ?[]const u8 = null,
     env: ?*const std.process.Environ.Map = null,
@@ -217,6 +218,17 @@ pub const Manager = struct {
         return self.ensureIndex(match orelse return error.McpServerNotFound);
     }
 
+    /// A cancelled exchange cannot leave a partial message on the next
+    /// prompt's connection. Lazy servers reconnect on explicit discovery.
+    pub fn reconnect(self: *Manager) !void {
+        if (self.lazy) return;
+        for (self.conns.items, 0..) |c, idx| {
+            if (!c.connected and c.err_msg == null) self.ensureIndex(idx) catch |err| {
+                if (err == error.Cancelled) return err;
+            };
+        }
+    }
+
     fn ensureIndex(self: *Manager, idx: usize) !void {
         const conn = &self.conns.items[idx];
         if (conn.connected) return;
@@ -227,7 +239,7 @@ pub const Manager = struct {
             // A task timeout during lazy discovery must not disable this
             // server for future prompts in the same TUI or serve process.
             const expired = if (self.task_deadline) |end| end.durationFromNow(self.io).raw.nanoseconds <= 0 else false;
-            if (!expired) conn.err_msg = @errorName(err);
+            if (!expired and err != error.Cancelled) conn.err_msg = @errorName(err);
             conn.http_session_id = null;
             conn.close(self.gpa, self.io);
             return err;
@@ -345,7 +357,21 @@ pub const Manager = struct {
         const req_id = conn.next_id;
         conn.next_id += 1;
         const payload = try toolsCallRequest(arena, req_id, dt.tool_name, args_val);
-        const resp_body = try self.exchange(arena, conn, req_id, payload, .now(self.io, .awake));
+        const resp_body = self.exchange(arena, conn, req_id, payload, .now(self.io, .awake)) catch |err| {
+            if (err == error.Cancelled) {
+                const idx = dt.server_index;
+                var i = self.tools.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (self.tools.items[i].server_index == idx) _ = self.tools.orderedRemove(i);
+                }
+                conn.connected = false;
+                conn.tool_count = 0;
+                conn.http_session_id = null;
+                conn.close(self.gpa, self.io);
+            }
+            return err;
+        };
         return formatCallResponse(arena, dt.server_name, dt.tool_name, resp_body.payload);
     }
 
@@ -437,7 +463,7 @@ pub const Manager = struct {
             .stdio => {
                 const st = conn.stdio orelse return error.McpNotConnected;
                 const line = try std.fmt.allocPrint(arena, "{s}\n", .{payload});
-                try proc.writeStreamingAllWithTimeout(self.io, st.child.stdin.?, line, timeout_ms);
+                try proc.writeStreamingAllWithTimeout(self.io, st.child.stdin.?, line, timeout_ms, self.opts.cancellation);
             },
             .http => {
                 const url = conn.server.url orelse return error.McpMissingUrl;
@@ -454,6 +480,7 @@ pub const Manager = struct {
     }
 
     fn remainingMs(self: *Manager, started: std.Io.Clock.Timestamp) !u64 {
+        try proc.checkCancel(self.opts.cancellation);
         const timeout = proc.effectiveTimeoutMs(self.opts.timeout_ms, default_timeout_ms);
         const elapsed = started.untilNow(self.io).raw.toMilliseconds();
         if (elapsed >= timeout) return error.Timeout;
@@ -466,9 +493,9 @@ pub const Manager = struct {
             .stdio => {
                 const st = conn.stdio orelse return error.McpNotConnected;
                 const line = try std.fmt.allocPrint(arena, "{s}\n", .{payload});
-                try proc.writeStreamingAllWithTimeout(self.io, st.child.stdin.?, line, timeout_ms);
+                try proc.writeStreamingAllWithTimeout(self.io, st.child.stdin.?, line, timeout_ms, self.opts.cancellation);
                 const reader = st.ensureReader(self.io);
-                return try readJsonRpcResponseWithTimeout(arena, self.io, reader, req_id, try self.remainingMs(started));
+                return try readJsonRpcResponseWithTimeout(arena, self.io, reader, req_id, try self.remainingMs(started), self.opts.cancellation);
             },
             .http => {
                 const url = conn.server.url orelse return error.McpMissingUrl;
@@ -531,13 +558,14 @@ fn readJsonRpcResponseWithTimeout(
     reader: *std.Io.Reader,
     expected_id: u64,
     timeout_ms: u64,
+    cancel: ?*proc.Cancellation,
 ) !RpcResponse {
     const Outcome = union(enum) { done: ReadRpcAttempt, timed_out: void };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
 
     sel.concurrent(.done, readJsonRpcAttempt, .{ arena, reader, expected_id }) catch |err| return err;
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, timeout_ms }) catch |err| {
+    sel.concurrent(.timed_out, proc.sleepFor, .{ io, timeout_ms, cancel }) catch |err| {
         sel.cancelDiscard();
         return err;
     };
@@ -547,6 +575,7 @@ fn readJsonRpcResponseWithTimeout(
         return error.Canceled;
     };
     sel.cancelDiscard();
+    try proc.checkCancel(cancel);
     return switch (winner) {
         .done => |r| switch (r) {
             .ok => |body| body,
@@ -765,7 +794,7 @@ fn postJson(
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
     sel.concurrent(.done, doPostAttempt, .{ arena, io, server, url, payload, session_id, opts }) catch |err| return err;
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, timeout_ms }) catch |err| {
+    sel.concurrent(.timed_out, proc.sleepFor, .{ io, timeout_ms, opts.cancellation }) catch |err| {
         sel.cancelDiscard();
         return err;
     };
@@ -774,6 +803,7 @@ fn postJson(
         return error.Canceled;
     };
     sel.cancelDiscard();
+    try proc.checkCancel(opts.cancellation);
     return switch (winner) {
         .done => |r| switch (r) {
             .ok => |ex| ex,
@@ -908,14 +938,6 @@ fn statusOk(status: u16) bool {
 
 fn statusOkOrAccepted(status: u16) bool {
     return statusOk(status) or status == 202 or status == 204;
-}
-
-fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
-    const d: std.Io.Clock.Duration = .{
-        .raw = std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)),
-        .clock = .awake,
-    };
-    d.sleep(io) catch {};
 }
 
 test "mcp: Manager connects to persistent stdio server, discovers tools, and reuses process across calls" {

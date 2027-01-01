@@ -58,6 +58,15 @@ class ProfileTest(agent_smoke.LoopbackTest):
         self.assertEqual(minimal["uncached_per_success"], 6 * (321 - 123))
         self.assertGreater(full["seconds_per_success"], 0)
 
+    def test_binary_pairs_keep_builds_separate(self):
+        self.model.script = [batch(call("file_read", path="routes.ini")), answer("r-137")] * 4
+        report = json.loads(subprocess.check_output([
+            sys.executable, ab.__file__, "--bin", BINARY, "--baseline-bin", BINARY,
+            "--base-url", self.base_url, "--model", "mock", "--case", "lookup"], timeout=30))
+        self.assertEqual([r["build"] for r in report["tasks"]], ["baseline", "candidate", "candidate", "baseline"])
+        self.assertEqual(len(report["summary"]), 4)
+        self.assertTrue(all(r["passed"] == 1 for r in report["summary"]))
+
     def test_reject_entire_batch_but_count_usage(self):
         duplicate = {"name": "file_read", "arguments": '{"path":"../private","path":"routes.ini"}'}
         for other in (duplicate, call("bash", command="true"), call("file_read", path="../private"),

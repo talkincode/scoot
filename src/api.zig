@@ -7,7 +7,6 @@ const llm = @import("llm.zig");
 const paths = @import("paths.zig");
 const policy = @import("policy.zig");
 const session = @import("session.zig");
-const skill = @import("skill.zig");
 const mcp = @import("tools/mcp.zig");
 const vault_mod = @import("vault.zig");
 
@@ -27,6 +26,18 @@ pub const RunResult = struct {
     reply: []const u8,
 };
 
+/// Optional identity and recovery status, also populated on failure.
+/// The ID lives in the result allocator and aliases RunResult.session_id
+/// on success. A null recovery status means the journal could not be checked.
+pub const RunInfo = struct {
+    session_id: []const u8 = "",
+    recovery_required: ?bool = null,
+    started: ?struct {
+        ctx: *anyopaque,
+        emitFn: *const fn (*anyopaque, []const u8) anyerror!void,
+    } = null,
+};
+
 pub const RunOptions = struct {
     result_allocator: ?std.mem.Allocator = null,
     /// Retry only transient failures of the current model request, never a run.
@@ -34,6 +45,9 @@ pub const RunOptions = struct {
     max_retries: u32 = 2,
     event_sink: ?*const agent.EventSink = null,
     steering: ?agent.Steering = null,
+    questions: ?agent.Questions = null,
+    progress: ?agent.ProgressSink = null,
+    info: ?*RunInfo = null,
     stream: ?bool = null,
 };
 
@@ -46,7 +60,7 @@ const RuntimeState = struct {
     mcp_manager: mcp.Manager,
     agent_template: agent.Agent,
     dirs: paths.Paths,
-    skill_paths: []const []const u8,
+    cfg: config.Config,
     audit_max_retained_generations: u32 = audit.default_max_retained_generations,
 };
 
@@ -61,7 +75,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
         .mcp_manager = mcp.Manager.init(gpa, io, .{ .env = options.env }),
         .agent_template = undefined,
         .dirs = undefined,
-        .skill_paths = &.{},
+        .cfg = undefined,
     };
     errdefer {
         state.mcp_manager.deinit();
@@ -133,7 +147,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
     state.agent_template.mcp = &state.mcp_manager;
     state.agent_template.vault = &state.vault;
     state.dirs = cfg.dirs;
-    state.skill_paths = if (cfg.skills.enabled) try cfg.skillPaths(arena, io) else &.{};
+    state.cfg = cfg;
     state.audit_max_retained_generations = cfg.audit.max_retained_generations;
 
     return @ptrCast(state);
@@ -166,12 +180,22 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     defer if (options.event_sink) |sink| sink.emitRun(.{ .terminal = .{ .failed = failed, .usage = ag.usage } });
     errdefer failed = true;
 
+    if (options.info) |info| {
+        info.session_id = "";
+        info.recovery_required = null;
+    }
     const sid = try session.newId(arena, state.io, "api");
+    if (options.info) |info| {
+        info.session_id = try result_allocator.dupe(u8, sid);
+        if (info.started) |hook| try hook.emitFn(hook.ctx, sid);
+    }
+    defer if (options.info) |info| {
+        info.recovery_required = if (@import("recovery.zig").requireClear(state.io, state.dirs.sessions_dir, sid)) false else |err| if (err == error.RecoveryRequired) true else null;
+    };
     var sess = session.Session.init(sid);
     sess.turn.state_dir = state.dirs.state_dir;
     defer sess.deinit(arena);
     try sess.append(arena, .system, agent.system_prompt);
-    const refs = injectSkills(arena, state.io, state.skill_paths, &sess);
     if (state.vault.count() > 0) {
         if (state.vault.formatContextManifest(arena)) |vm| {
             if (vm.len > 0) try sess.append(arena, .system, vm);
@@ -179,9 +203,11 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     }
     try sess.append(arena, .user, goal);
 
-    ag.skills = refs;
+    ag.skills = state.cfg.discoverSkills(arena, state.io);
     ag.events = options.event_sink;
     ag.steering = options.steering;
+    ag.questions = options.questions;
+    ag.progress_sink = options.progress;
     ag.stream = options.stream orelse (options.event_sink != null);
 
     ag.max_retries = options.max_retries;
@@ -189,7 +215,7 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     try sess.persist(state.io, state.dirs.sessions_dir);
 
     return .{
-        .session_id = try result_allocator.dupe(u8, sid),
+        .session_id = if (options.info) |info| info.session_id else try result_allocator.dupe(u8, sid),
         .reply = try result_allocator.dupe(u8, reply),
     };
 }
@@ -210,20 +236,6 @@ pub fn stop(rt: *Runtime) void {
     state.mcp_manager.deinit();
     state.arena_state.deinit();
     gpa.destroy(state);
-}
-
-fn injectSkills(arena: std.mem.Allocator, io: std.Io, search_paths: []const []const u8, sess: *session.Session) []const agent.SkillRef {
-    if (search_paths.len == 0) return &.{};
-    var reg: skill.Registry = .{};
-    reg.discoverAll(arena, io, search_paths) catch return &.{};
-    if (reg.count() == 0) return &.{};
-    const manifest = reg.manifest(arena) catch return &.{};
-    sess.append(arena, .system, manifest) catch return &.{};
-    var refs: std.ArrayList(agent.SkillRef) = .empty;
-    for (reg.skills.items) |s| {
-        refs.append(arena, .{ .name = s.name, .dir = s.dir }) catch return &.{};
-    }
-    return refs.items;
 }
 
 test "api: start and stop lifecycle with clean temp home" {

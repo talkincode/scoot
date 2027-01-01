@@ -27,7 +27,7 @@ def lines(*messages):
     return b"".join(json.dumps(m).encode() + b"\n" for m in messages)
 
 
-class SteeringTests(agent_smoke.LoopbackTest):
+class ServeTest(agent_smoke.LoopbackTest):
     handler = Handler
 
     def setUp(self):
@@ -47,6 +47,8 @@ class SteeringTests(agent_smoke.LoopbackTest):
     def close(p):
         if p.poll() is None:
             p.kill()
+        if p.stdin and p.stdin.closed:
+            p.stdin = None  # Python 3.12 tries to flush an already closed control pipe.
         p.communicate(timeout=5)
 
     def run_script(self, script, *commands):
@@ -59,6 +61,8 @@ class SteeringTests(agent_smoke.LoopbackTest):
         self.assertTrue(select.select([p.stdout], [], [], 5)[0], "no flushed response")
         return json.loads(p.stdout.readline())
 
+
+class SteeringTests(ServeTest):
     def test_live_input_follows_the_whole_batch_and_survives_resume(self):
         p = self.start(batch(call("bash", command="echo once >> count"), call("file_read", path="note")),
                        answer("done"), answer("next"))
@@ -128,7 +132,9 @@ class SteeringTests(agent_smoke.LoopbackTest):
     def test_cancel_keeps_receipts_and_next_run_is_independent(self):
         rows = self.run_script([WRITE, answer("fresh")], START, CANCEL,
                                {"method": "run", "params": {"goal": "new"}})
-        self.assertEqual(rows[-2], {"ok": False, "error": "Cancelled"})
+        pending, = self.sessions.glob("*.pending")
+        self.assertEqual(rows[-2], {"ok": False, "error": "Cancelled",
+                                    "session_id": pending.stem, "recovery_required": True})
         self.assertEqual(rows[-1]["reply"], "fresh")
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(len(list(self.sessions.glob("*.pending"))), 1)

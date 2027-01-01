@@ -22,7 +22,7 @@ def read_batch():
     return batch(call("file_read", path="one"), call("file_read", path="two"))
 
 
-class SteeringTests(agent_smoke.LoopbackTest):
+class TerminalTest(agent_smoke.LoopbackTest):
     def start(self, *script, policy="confirm"):
         self.model.requests, self.model.script = [], list(script)
         self.master, slave = pty.openpty()
@@ -35,7 +35,7 @@ class SteeringTests(agent_smoke.LoopbackTest):
         finally:
             os.close(slave)
         self.addCleanup(self.stop)
-        self.wait("Welcome")
+        return self.wait("Welcome")
 
     def stop(self):
         if self.proc.poll() is None:
@@ -55,6 +55,7 @@ class SteeringTests(agent_smoke.LoopbackTest):
             data = os.read(self.master, 65536)
             self.assertTrue(data, screen[-300:])
             screen.extend(data)
+        return bytes(screen)
 
     def exit(self):
         self.wait("\x1b[?1049l", b"/exit\r")
@@ -65,6 +66,8 @@ class SteeringTests(agent_smoke.LoopbackTest):
         self.wait("Steer · Enter", b"begin\r")
         self.assertEqual(len(self.model.requests), 1)
 
+
+class SteeringTests(TerminalTest):
     def test_default_off_and_toggle(self):
         self.start(read_batch(), answer("first-done"), read_batch(), answer("second-done"))
         self.wait("first-done", b"initial\r")

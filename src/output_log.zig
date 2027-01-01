@@ -301,7 +301,7 @@ const Stream = struct {
     }
 };
 
-fn suffix(text: []const u8, cap: usize) []const u8 {
+pub fn suffix(text: []const u8, cap: usize) []const u8 {
     var start = text.len -| cap;
     while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
     return text[start..];

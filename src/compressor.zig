@@ -10,6 +10,7 @@ pub const Options = struct {
     keep_recent: usize,
     target_budget_bytes: ?usize = null,
     on_overflow: bool = false,
+    over_budget: bool = false,
     io: ?std.Io = null,
 };
 
@@ -27,6 +28,10 @@ pub const default: Compressor = .{ .extractive = {} };
 pub fn fromString(s: []const u8) Compressor {
     if (std.mem.eql(u8, s, "drop")) return .{ .drop = {} };
     return .{ .extractive = {} };
+}
+
+pub fn oldManifest(m: Message) bool {
+    return m.role == .system and std.mem.startsWith(u8, m.content, @import("skill.zig").manifest_header);
 }
 
 pub fn historyBytes(messages: []const Message) usize {
@@ -49,7 +54,7 @@ pub const Context = struct {
     // Reconstruct the same previews on a later pin/unpin, never the raw output.
     clip_end: usize = 0,
     clip_limit: usize = 0,
-    // Only a provider-confirmed overflow can shorten an older initial goal.
+    // Only hard local or provider limits can shorten an older initial goal.
     clip_first: bool = false,
     pins: [4]Range = undefined,
     count: usize = 0,
@@ -178,6 +183,7 @@ const Retained = struct {
     fn bytes(self: Retained, archive: []const Message, state: Context) usize {
         var required: usize = 0;
         for (archive, 0..) |m, i| {
+            if (oldManifest(m)) continue;
             if (self.includes(archive, i, &state)) {
                 required += if (state.clip_first and i == self.first and !state.pinned(i)) first_limit else historyBytes(archive[i..][0..1]);
             } else if (i == state.summary) required += m.content.len;
@@ -238,7 +244,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
         // A user note immediately after tool receipts is steering the same
         // task. Keep that batch together with the new instruction.
         const batch_end = if (n >= 2 and archive[n - 1].role == .user and archive[n - 2].role == .tool) n - 1 else n;
-        if (options.on_overflow) {
+        if (options.on_overflow or options.over_budget) {
             // The 65% shrink target is advisory. A retry must retain the
             // latest tool batch, including evidence of completed writes when
             // the same batch also returned a context_compact summary.
@@ -256,7 +262,8 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
                 next.clip_first = true;
                 required -= archive[first].content.len - first_limit;
             }
-            target = @max(target, required + batch);
+            // A local byte budget is a hard limit. Never enlarge it.
+            if (options.on_overflow) target = @max(target, required + batch);
         }
         if (required > target) return false;
         var room = target - required;
@@ -314,6 +321,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
             try adopt(gpa, &owned, marker);
             if (marker.len > 0) try rebuilt.append(gpa, .{ .role = .assistant, .content = marker });
         }
+        if (oldManifest(m)) continue;
         if (i >= next.suffix or keep.includes(archive, i, &state)) {
             var shown = m;
             const clip_first = i == first and next.clip_first and !state.pinned(i);
