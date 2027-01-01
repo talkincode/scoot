@@ -364,14 +364,27 @@ def case_tui_pty_smoke(ctx: EvalContext) -> str:
         assert "/mcp" in help_out and "/resume" in help_out, f"TUI /help missing commands"
 
         os.write(master, b"What is 61 * 73? Reply with digits only.\r")
+        # A tool preview can contain 4453 before the turn is complete.
+        # Wait for the completed transcript and journal cleanup before
+        # sending another command.
+        sessions = home / "state" / "sessions"
         ans_buf = b""
         deadline = time.time() + min(ctx.timeout, 30)
         while time.time() < deadline:
             chunk = drain(0.25)
             ans_buf += chunk
-            if b"4453" in ans_buf and b"tok:" in ans_buf:
-                break
-        assert b"4453" in ans_buf and b"tok:" in ans_buf, f"TUI did not finish streaming 4453 + usage header"
+            # A model may request a calculator. Never let the "a" in
+            # /usage get consumed as an "always allow" confirmation.
+            if b"\x1b[43;30;1m Allow " in chunk:
+                os.write(master, b"n")
+            if b"4453" in ans_buf and b"tok:" in ans_buf and any(sessions.glob("*.jsonl")):
+                if not any(sessions.glob("*.pending")):
+                    break
+        else:
+            raise AssertionError(f"TUI did not commit a final reply: {ans_buf[-320:]!r}")
+        transcript, = sessions.glob("*.jsonl")
+        final = json.loads(transcript.read_text().splitlines()[-1])
+        assert final["role"] == "assistant" and "4453" in final["content"], "Missing final assistant answer"
 
         os.write(master, b"/usage\r")
         usage_out = drain(0.6).decode("utf-8", "replace")
