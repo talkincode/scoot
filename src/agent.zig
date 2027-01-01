@@ -216,6 +216,8 @@ const continuation_prompt = "Continue the cut-off answer exactly where it stoppe
 /// transcript, so recall, resume, and the pairing of tool calls stay exact.
 const Progress = struct {
     started: std.Io.Clock.Timestamp,
+    deadline: ?std.Io.Clock.Timestamp = null,
+    spent: u64 = 0,
     turn: u32 = 0,
     compactions: u32 = 0,
     history_limit: usize = 0,
@@ -223,6 +225,16 @@ const Progress = struct {
     schema_tokens: usize = 0,
     // Borrows from the persistent MCP catalog, never the request arena.
     selected: ?llm.ToolDef = null,
+
+    fn checkTime(self: *const Progress, io: std.Io) !void {
+        if (self.deadline) |end| {
+            if (end.durationFromNow(io).raw.nanoseconds <= 0) return error.TaskTimeout;
+        }
+    }
+
+    fn toolTimeout(self: *const Progress, ag: *const Agent, default_ms: u64) !u64 {
+        return tools.proc.withinDeadline(ag.io, self.deadline, tools.proc.effectiveTimeoutMs(ag.tool_timeout_ms, default_ms));
+    }
 
     fn line(self: Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session) ![]const u8 {
         const elapsed = self.started.untilNow(ag.io).raw.toMilliseconds();
@@ -235,6 +247,8 @@ const Progress = struct {
         if (ag.context_window) |cw| try w.print(" context~{d}/{d}tok", .{ (used + 2) / 3 + self.schema_tokens, cw });
         if (ag.usage.has_usage) try w.print(" last_input={d} total={d} cached={d}", .{ ag.last_turn_prompt_tokens, ag.usage.total_tokens, ag.usage.cached_tokens });
         try w.print(" elapsed={d}ms archive={d}", .{ elapsed, sess.archiveItems().len });
+        if (ag.max_total_tokens != 0) try w.print(" task_tokens={d}/{d}", .{ self.spent, ag.max_total_tokens });
+        if (ag.task_timeout_ms != 0) try w.print(" task_timeout_ms={d}", .{ag.task_timeout_ms});
         return text.written();
     }
 
@@ -274,6 +288,8 @@ pub const Agent = struct {
     complete_ctx: *anyopaque,
     complete_fn: CompleteFn,
     max_turns: u32 = 32,
+    task_timeout_ms: u64 = 0,
+    max_total_tokens: u64 = 0,
     max_retries: u32 = 2,
     sessions_dir: ?[]const u8 = null,
     cache_outputs: bool = true,
@@ -385,6 +401,16 @@ pub const Agent = struct {
     /// response (with no tool calls) or `max_turns` is reached.
     pub fn run(self: *Agent, backing: std.mem.Allocator, sess: *session.Session) ![]const u8 {
         if (sess.needs_reload) return error.SessionReloadRequired;
+        var progress: Progress = .{ .started = .now(self.io, .awake) };
+        if (self.task_timeout_ms != 0) progress.deadline = progress.started.addDuration(.{
+            .clock = .awake,
+            .raw = .fromMilliseconds(@intCast(@min(self.task_timeout_ms, std.math.maxInt(i64)))),
+        });
+        const previous = if (self.mcp) |mgr| mgr.task_deadline else null;
+        if (self.mcp) |mgr| mgr.task_deadline = progress.deadline;
+        defer if (self.mcp) |mgr| {
+            mgr.task_deadline = previous;
+        };
         const recovering = sess.journal.recovering;
         // A completion callback can explicitly cancel between turns. Keep
         // ownership until the caller saves a cancellation reply or closes
@@ -395,7 +421,6 @@ pub const Agent = struct {
             try sess.beginTurn(self.io, dir);
             if (!recovering) try recovery.requireClear(self.io, dir, sess.id);
         }
-        var progress: Progress = .{ .started = .now(self.io, .awake) };
         var partial: std.ArrayList(u8) = .empty;
         defer partial.deinit(backing);
         var retries: u32 = 0;
@@ -413,9 +438,10 @@ pub const Agent = struct {
             var stream_bridge = StreamBridge{ .agent = self };
             // Both attempts stay inside this completion. No agent restart, tool
             // dispatch or journal mutation occurs between model requests.
-            var retry = llm.Retry{ .max_retries = self.max_retries };
+            var retry = llm.Retry{ .max_retries = self.max_retries, .deadline = progress.deadline };
             const opts = llm.ChatOptions{
                 .retry = &retry,
+                .remaining_tokens = if (self.max_total_tokens != 0) self.max_total_tokens - progress.spent else null,
                 .tools = tool_defs,
                 .stream = self.stream,
                 .sink = if (self.events != null) .{
@@ -427,7 +453,9 @@ pub const Agent = struct {
             var shrunk = false;
             const completion = while (true) {
                 const request = try progress.messages(arena, self, sess, partial.items);
+                try progress.checkTime(self.io);
                 break self.complete_fn(self.complete_ctx, arena, request, opts) catch |err| {
+                    if (err == error.BackendError) try progress.checkTime(self.io);
                     cancelled = err == error.Cancelled;
                     if (err != error.BackendError or !retry.context_overflow or shrunk or stream_bridge.emitted) return err;
                     const target = compressor.historyBytes(sess.items()) * 65 / 100;
@@ -462,6 +490,17 @@ pub const Agent = struct {
 
             const finish = completion.finish_reason;
             const cut = std.mem.eql(u8, finish, "length") or std.mem.eql(u8, finish, "max_tokens");
+            try progress.checkTime(self.io);
+            if (opts.remaining_tokens) |left| {
+                const u = completion.usage;
+                if (!u.has_usage or u.partial or u.total_tokens == 0) return error.TaskUsageUnavailable;
+                // An exact fit may finish the task, but cannot start a tool or
+                // another request. Count cached input and failed continuations.
+                if (u.total_tokens > left or (u.total_tokens == left and
+                    (cut or completion.tool_calls.len > 0 or std.mem.trim(u8, completion.content, " \t\r\n").len == 0)))
+                    return error.TaskTokenBudgetExceeded;
+                progress.spent += u.total_tokens;
+            }
             if (std.mem.eql(u8, finish, "content_filter") or std.mem.eql(u8, finish, "refusal")) return error.ResponseRefused;
             const no_calls = completion.tool_calls.len == 0;
             if (!cut and finish.len != 0 and !std.mem.eql(u8, finish, "stop") and !std.mem.eql(u8, finish, "end_turn") and
@@ -494,12 +533,10 @@ pub const Agent = struct {
             }
             retries = 0;
             progress.selected = null;
-            // Record assistant message with its requested tool_calls.
-            try sess.appendAssistantToolCalls(backing, completion.content, completion.tool_calls);
-
             // Execute each tool call and feed back matching role="tool" messages.
             const old_summary = sess.context.summary;
-            for (completion.tool_calls) |tc| {
+            for (completion.tool_calls, 0..) |tc, i| {
+                try progress.checkTime(self.io);
                 if (self.audit) |lg| {
                     const line = std.fmt.allocPrint(arena, "{s} {s}", .{ tc.name, tc.arguments }) catch tc.name;
                     lg.log(.tool_call, self.redacted(arena, line)) catch {};
@@ -520,7 +557,9 @@ pub const Agent = struct {
                     tc.name;
                 if (denied == null and self.policy_mode == .confirm and !self.session_auto_approve and self.needsConfirmation(tc.name, tc.arguments)) {
                     if (self.confirm) |hook| {
-                        switch (hook.ask(operation, tc.arguments)) {
+                        const decision = hook.ask(operation, tc.arguments);
+                        try progress.checkTime(self.io);
+                        switch (decision) {
                             .allow_once => {},
                             .allow_session => self.session_auto_approve = true,
                             .deny => denied = "[Denied by user] The user declined this tool call. Ask or try a safer approach.",
@@ -528,6 +567,10 @@ pub const Agent = struct {
                     }
                 }
 
+                // A human confirmation may have outlived the task. Do not
+                // append an unpaired batch or start an intent in that case.
+                try progress.checkTime(self.io);
+                if (i == 0) try sess.appendAssistantToolCalls(backing, completion.content, completion.tool_calls);
                 const kind = std.meta.stringToEnum(BuiltinTool, tc.name);
                 var record: recovery.Entry = .{
                     .session_id = sess.id,
@@ -557,6 +600,7 @@ pub const Agent = struct {
                     continue;
                 }
 
+                try progress.checkTime(self.io);
                 record.status = .returned;
                 const output = self.execTool(arena, sess, tc.name, tc.arguments, &progress, &record) catch |err| blk: {
                     // An unconfirmed group shutdown must leave the intent unknown.
@@ -575,6 +619,7 @@ pub const Agent = struct {
                     .receipt = record,
                 } });
                 try sess.appendToolResult(backing, tc.id, output);
+                try progress.checkTime(self.io);
             }
             if (sess.context.summary != old_summary) {
                 self.last_turn_prompt_tokens = 0;
@@ -751,7 +796,7 @@ pub const Agent = struct {
                 const args = try parseToolArgs(BashArgs, arena, input);
                 const environ_map = try self.subprocessEnviron(arena);
                 const res = try tools.bash.run(arena, self.io, args.command, .{
-                    .timeout_ms = self.tool_timeout_ms,
+                    .timeout_ms = try progress.toolTimeout(self, tools.bash.default_timeout_ms),
                     .environ_map = environ_map,
                     .capture_log = true,
                 });
@@ -808,7 +853,7 @@ pub const Agent = struct {
                     }
                 }
                 const resp = try tools.http.request(arena, self.io, method, resolved_url, resolved_body, .{
-                    .timeout_ms = self.tool_timeout_ms,
+                    .timeout_ms = try progress.toolTimeout(self, tools.http.default_timeout_ms),
                     .ca_file = self.ca_file,
                     .extra_headers = hdrs.items,
                 });
@@ -1211,4 +1256,49 @@ test "agent: catalog approval names the real MCP tool and denial prevents dispat
     defer gpa.free(reply);
     try std.testing.expect(mock.confirmed);
     try std.testing.expect(std.mem.startsWith(u8, sess.items()[2].content, "[Denied by user]"));
+}
+
+test "agent: per-task limits reset independently of session usage and expired approval cannot write" {
+    const Brain = struct {
+        tool: bool = false,
+
+        fn complete(ctx: *anyopaque, _: std.mem.Allocator, _: []const llm.Message, opts: llm.ChatOptions) anyerror!llm.Completion {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqual(10, opts.remaining_tokens.?);
+            const usage = llm.Usage{ .has_usage = true, .total_tokens = if (self.tool) 1 else 10 };
+            if (!self.tool) return .{ .usage = usage, .content = "done" };
+            return .{ .usage = usage, .tool_calls = &.{.{
+                .id = "tc",
+                .name = "bash",
+                .arguments = "{\"command\":\"true\"}",
+            }} };
+        }
+
+        fn wait(_: *anyopaque, _: []const u8, _: []const u8) ConfirmDecision {
+            std.testing.io.sleep(.fromMilliseconds(60), .awake) catch unreachable;
+            return .allow_session;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var brain: Brain = .{};
+    var ag = Agent{
+        .io = std.testing.io,
+        .complete_ctx = &brain,
+        .complete_fn = Brain.complete,
+        .max_total_tokens = 10,
+        .confirm = .{ .ctx = &brain, .askFn = Brain.wait },
+    };
+    var sess = session.Session.init("task");
+    defer sess.deinit(gpa);
+    for (0..2) |_| {
+        try sess.append(gpa, .user, "ask");
+        gpa.free(try ag.run(gpa, &sess));
+    }
+    try std.testing.expectEqual(20, ag.usage.total_tokens);
+    try sess.append(gpa, .user, "run");
+    ag.task_timeout_ms = 30;
+    brain.tool = true;
+    try std.testing.expectError(error.TaskTimeout, ag.run(gpa, &sess));
+    try std.testing.expect(!ag.session_auto_approve);
+    try std.testing.expectEqual(llm.Role.user, sess.last().?.role);
 }

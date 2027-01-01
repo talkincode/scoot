@@ -9,6 +9,15 @@ pub fn effectiveTimeoutMs(timeout_ms: u64, default_timeout_ms: u64) u64 {
     return if (timeout_ms == 0) default_timeout_ms else timeout_ms;
 }
 
+/// Preserve a shorter tool timeout. Round up the last fraction of a
+/// millisecond so it can never become the special "module default" zero.
+pub fn withinDeadline(io: std.Io, deadline: ?std.Io.Clock.Timestamp, timeout_ms: u64) !u64 {
+    const end = deadline orelse return timeout_ms;
+    const ns = end.durationFromNow(io).raw.nanoseconds;
+    if (ns <= 0) return error.TaskTimeout;
+    return @intCast(@min(timeout_ms, @divTrunc(ns + 999_999, 1_000_000)));
+}
+
 const StdinWriteAttempt = union(enum) {
     ok: void,
     err: anyerror,

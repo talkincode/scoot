@@ -164,6 +164,8 @@ pub const Agent = struct {
     tool_profile: []const u8 = "full",
     budget_feedback: bool = true,
     max_turns: u32 = 32,
+    task_timeout_ms: u64 = 0,
+    max_total_tokens: u64 = 0,
     compactor: []const u8 = "extractive",
     context_budget_bytes: usize = default_context_budget_bytes,
 

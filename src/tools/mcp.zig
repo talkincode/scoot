@@ -158,6 +158,7 @@ pub const Manager = struct {
     arena_state: std.heap.ArenaAllocator,
     io: std.Io,
     opts: Options,
+    task_deadline: ?std.Io.Clock.Timestamp = null,
     lazy: bool = false,
     conns: std.ArrayList(ServerConn) = .empty,
     tools: std.ArrayList(DiscoveredTool) = .empty,
@@ -223,7 +224,11 @@ pub const Manager = struct {
         const start = self.tools.items.len;
         self.connectOne(idx) catch |err| {
             self.tools.shrinkRetainingCapacity(start);
-            conn.err_msg = @errorName(err);
+            // A task timeout during lazy discovery must not disable this
+            // server for future prompts in the same TUI or serve process.
+            const expired = if (self.task_deadline) |end| end.durationFromNow(self.io).raw.nanoseconds <= 0 else false;
+            if (!expired) conn.err_msg = @errorName(err);
+            conn.http_session_id = null;
             conn.close(self.gpa, self.io);
             return err;
         };
@@ -427,7 +432,7 @@ pub const Manager = struct {
     }
 
     fn notify(self: *Manager, arena: std.mem.Allocator, conn: *ServerConn, payload: []const u8) !void {
-        const timeout_ms = proc.effectiveTimeoutMs(self.opts.timeout_ms, default_timeout_ms);
+        const timeout_ms = try self.remainingMs(.now(self.io, .awake));
         switch (conn.kind) {
             .stdio => {
                 const st = conn.stdio orelse return error.McpNotConnected;
@@ -436,7 +441,9 @@ pub const Manager = struct {
             },
             .http => {
                 const url = conn.server.url orelse return error.McpMissingUrl;
-                const ex = try postJson(arena, self.io, conn.server, url, payload, conn.http_session_id, self.opts);
+                var opts = self.opts;
+                opts.timeout_ms = timeout_ms;
+                const ex = try postJson(arena, self.io, conn.server, url, payload, conn.http_session_id, opts);
                 if (ex.session_id) |sid| {
                     conn.http_session_id = try self.arena_state.allocator().dupe(u8, sid);
                 }
@@ -450,7 +457,7 @@ pub const Manager = struct {
         const timeout = proc.effectiveTimeoutMs(self.opts.timeout_ms, default_timeout_ms);
         const elapsed = started.untilNow(self.io).raw.toMilliseconds();
         if (elapsed >= timeout) return error.Timeout;
-        return timeout - @as(u64, @intCast(elapsed));
+        return proc.withinDeadline(self.io, self.task_deadline, timeout - @as(u64, @intCast(elapsed)));
     }
 
     fn exchange(self: *Manager, arena: std.mem.Allocator, conn: *ServerConn, req_id: u64, payload: []const u8, started: std.Io.Clock.Timestamp) !RpcResponse {

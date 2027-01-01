@@ -9,7 +9,7 @@ No Node, no Python, no runtime dependencies — copy a single static binary to y
 ## Highlights
 
 - **Static Linux CLI**. CI checks that stripped `ReleaseSmall` binaries for `x86_64-linux-musl` and `aarch64-linux-musl` each fit in 1,000,000 bytes. These builds and stripped macOS releases omit unwind tables. Use `-Dstrip=false` for debugging.
-- **Built-in Raw-Mode TUI** (`scoot` / `scoot tui`): zero-dependency POSIX `termios` full-screen interface with live SSE streaming (including `reasoning_content`), live header token/speed counters, scrollable CJK-aware viewport, inline `[y]/[a]/[n]` tool confirmation, and `/help`, `/clear`, `/model`, `/mode`, `/mcp`, `/vault`, `/usage`, `/skills`, `/sessions`, `/resume`, `/exit`.
+- **Built-in Raw-Mode TUI** (`scoot` / `scoot tui`): zero-dependency POSIX `termios` full-screen interface with live SSE streaming (including `reasoning_content`), live header token/speed counters, scrollable CJK-aware viewport, inline `[y]/[a]/[n]` tool confirmation, and `/help`, `/clear`, `/model`, `/mode`, `/mcp`, `/vault`, `/usage`, `/skills`, `/sessions`, `/resume`, `/fork`, `/exit`.
 - **Ergonomic Unix CLI**:
   - Direct prompt: `scoot "summarize this repo"`
   - Pipe stdin: `git diff | scoot "write a commit message"`
@@ -51,7 +51,14 @@ Each turn holds `state/<id>.turn.lock` through the save, even for text-only repl
 
 For one-shot prompts, exit status `3` with `SessionSaveFailed` on stderr means the generated answer was printed but the session could not be saved. Preserve the answer and check the previous transcript before continuing. In automation, resume an explicit ID and serialize writes to each session.
 
+Run `scoot session fork <id>` offline to copy a completed conversation. Use the printed ID with `scoot --resume <new-id>`, or enter `/fork` in the TUI to branch and switch immediately. The new session keeps the full transcript and belongs to the current physical directory. The source stays unchanged. Output caches and session approvals stay behind. Resolve pending tool receipts first. Forking does not copy or roll back workspace files or undo external requests.
+
 ## Long tasks and interrupted answers
+
+Two optional limits under `[agent]` reset on each user request, even when continuing a session. Each defaults to `0` (disabled).
+
+- `task_timeout_ms = 120000` gives all model turns, retry delays and tools a shared 120 seconds. Backend, shell, HTTP and MCP timeouts still apply when shorter. The clock starts at the agent loop, after startup discovery. Synchronous file operations and human approvals are checked when they return. Expiry raises `TaskTimeout`.
+- `max_total_tokens = 20000` counts reported input and output across turns, including cached input, blank replies and continuations. Missing or incomplete usage raises `TaskUsageUnavailable`. A complete final reply may fit exactly. Overruns or further work at the limit raise `TaskTokenBudgetExceeded`. Scoot caps generation before sending a request, but input usage arrives after the response, so the provider may charge more than this limit.
 
 Scoot continues text cut off by the model's output limit and retries blank replies. A reply gets at most two additional requests within `max_turns`. Continuations have no tools. A truncated tool batch fails before execution. On failure, check any effects of earlier completed batches before retrying.
 
@@ -83,6 +90,8 @@ Scoot syncs call metadata before dispatch and records results in `state/sessions
 ### Optional tool profile
 
 Use `--tool-profile minimal` or set `tool_profile = "minimal"` under `[agent]` for a shorter default system prompt and fewer built-in tools. This disables `outline` and `http_request`, plus `grep` and `glob` outside readonly mode. Existing permissions, skills and MCP settings still apply. Use `--readonly` to restrict writes and shell access. The default is `full`, which you can restore per run with `--tool-profile full`.
+
+Use the [paired evaluation](eval/README.md) to compare pass rate, uncached input, time and repeated operations per success. Failed attempts count toward consumption.
 
 Under `[skills]`, set `trusted_project_dirs = ["/absolute/physical/project"]` to restrict project skill discovery to exact physical directory matches. Use `[]` to disable project discovery or omit the setting to keep `include_project_skills` behavior. User skills and explicitly configured extra paths are unaffected.
 

@@ -40,6 +40,9 @@ python3 eval/agent_smoke.py                                   # Offline agent an
 python3 eval/recovery_smoke.py                                # Interrupted tools and session recovery
 python3 eval/p3_smoke.py                                      # SSE, shell deadlines and session isolation
 python3 eval/p4_smoke.py                                      # MCP discovery, retries and large output
+python3 eval/p5_smoke.py                                      # Task time and token limits
+python3 eval/fork_smoke.py                                    # CLI and TUI session forks
+python3 eval/profile_ab_test.py                               # Paired evaluation and usage accounting
 make eval                                                     # Full 11-case E2E + size gate
 python3 eval/run.py --skip-static                             # Fast live E2E loop
 ```

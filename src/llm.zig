@@ -57,6 +57,7 @@ pub const ChatOptions = struct {
     stream: bool = true,
     sink: ?StreamSink = null,
     retry: ?*Retry = null,
+    remaining_tokens: ?u64 = null,
 };
 
 /// One budget per completion, shared with a possible smaller-context request.
@@ -69,13 +70,14 @@ pub const Retry = struct {
     deadline: ?std.Io.Clock.Timestamp = null,
 
     fn begin(self: *Retry, io: std.Io, timeout_ms: u64) void {
-        if (self.deadline == null) {
-            const timeout = proc.effectiveTimeoutMs(timeout_ms, default_timeout_ms);
-            self.deadline = .fromNow(io, .{
-                .clock = .awake,
-                .raw = .fromMilliseconds(@intCast(@min(timeout, std.math.maxInt(i64)))),
-            });
-        }
+        const timeout = proc.effectiveTimeoutMs(timeout_ms, default_timeout_ms);
+        const end = std.Io.Clock.Timestamp.fromNow(io, .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(@intCast(@min(timeout, std.math.maxInt(i64)))),
+        });
+        // The earlier of this completion, a previous attempt and the whole task.
+        if (self.deadline == null or end.raw.nanoseconds < self.deadline.?.raw.nanoseconds)
+            self.deadline = end;
     }
 
     fn delay(self: *Retry, io: std.Io, after_seconds: u32) ?u32 {
@@ -296,17 +298,19 @@ pub const Usage = struct {
     tokens_per_sec: f64 = 0,
     requests: u32 = 0,
     has_usage: bool = false,
+    partial: bool = false,
 
     pub fn add(self: *Usage, other: Usage) void {
         if (!other.has_usage) return;
-        self.prompt_tokens += other.prompt_tokens;
-        self.completion_tokens += other.completion_tokens;
-        self.total_tokens += other.total_tokens;
-        self.cached_tokens += other.cached_tokens;
-        self.reasoning_tokens += other.reasoning_tokens;
+        self.prompt_tokens +|= other.prompt_tokens;
+        self.completion_tokens +|= other.completion_tokens;
+        self.total_tokens +|= other.total_tokens;
+        self.cached_tokens +|= other.cached_tokens;
+        self.reasoning_tokens +|= other.reasoning_tokens;
         if (other.tokens_per_sec > 0) self.tokens_per_sec = other.tokens_per_sec;
-        self.requests += if (other.requests > 0) other.requests else 1;
+        self.requests +|= if (other.requests > 0) other.requests else 1;
         self.has_usage = true;
+        self.partial = self.partial or other.partial;
     }
 };
 
@@ -646,7 +650,22 @@ pub fn buildRequestBody(
     if (params.top_p) |v| try w.print(",\"top_p\":{d}", .{v});
     if (params.top_k) |v| try w.print(",\"top_k\":{d}", .{v});
     if (params.min_p) |v| try w.print(",\"min_p\":{d}", .{v});
-    if (params.max_completion_tokens) |v| {
+    if (opts.remaining_tokens) |left| {
+        // This bounds generation only. Usage reconciles the input cost after
+        // the request. Respect either spelling, including provider overrides.
+        var cap = @min(left, params.effectiveMaxOutputTokens() orelse std.math.maxInt(u32));
+        var modern = params.max_completion_tokens != null;
+        if (extra_body) |extra| {
+            if (extra == .object) {
+                if (jsonU64(extra.object, "max_tokens")) |n| cap = @min(cap, n);
+                if (jsonU64(extra.object, "max_completion_tokens")) |n| {
+                    cap = @min(cap, n);
+                    modern = true;
+                }
+            }
+        }
+        try w.print(",\"{s}\":{d}", .{ if (modern) "max_completion_tokens" else "max_tokens", cap });
+    } else if (params.max_completion_tokens) |v| {
         try w.print(",\"max_completion_tokens\":{d}", .{v});
     } else if (params.max_tokens orelse params.max_output_tokens) |v| {
         try w.print(",\"max_tokens\":{d}", .{v});
@@ -721,17 +740,18 @@ pub fn buildRequestBody(
         try w.writeByte(']');
     }
 
-    if (extra_body) |extra| try writeExtraBody(w, extra, params, opts.temperature);
+    if (extra_body) |extra| try writeExtraBody(w, extra, params, opts);
     try w.writeByte('}');
     return aw.writer.buffered();
 }
 
-fn writeExtraBody(w: *std.Io.Writer, extra: std.json.Value, params: ModelParams, opts_temp: ?f64) !void {
+fn writeExtraBody(w: *std.Io.Writer, extra: std.json.Value, params: ModelParams, opts: ChatOptions) !void {
     if (extra != .object) return;
     var it = extra.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (isReservedRequestField(key) or params.isEmittedField(opts_temp, key)) continue;
+        if (isReservedRequestField(key) or params.isEmittedField(opts.temperature, key)) continue;
+        if (opts.remaining_tokens != null and (std.mem.eql(u8, key, "max_tokens") or std.mem.eql(u8, key, "max_completion_tokens"))) continue;
         try w.writeByte(',');
         try jsonio.writeString(w, key);
         try w.writeByte(':');
@@ -1075,7 +1095,7 @@ fn jsonU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |n| if (n >= 0) @intCast(n) else null,
-        .float => |f| if (f >= 0) @intFromFloat(f) else null,
+        .float => |f| if (f >= 0 and f < 0x1p64 and @trunc(f) == f) @intFromFloat(f) else null,
         else => null,
     };
 }
@@ -1092,10 +1112,13 @@ fn jsonF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
 fn parseUsageValue(val: std.json.Value) Usage {
     if (val != .object) return .{};
     const obj = val.object;
-    const pt = jsonU64(obj, "prompt_tokens") orelse jsonU64(obj, "input_tokens") orelse 0;
-    const ct = jsonU64(obj, "completion_tokens") orelse jsonU64(obj, "output_tokens") orelse 0;
-    const tt = jsonU64(obj, "total_tokens") orelse (pt + ct);
-    if (pt == 0 and ct == 0 and tt == 0) return .{};
+    const input = jsonU64(obj, "prompt_tokens") orelse jsonU64(obj, "input_tokens");
+    const output = jsonU64(obj, "completion_tokens") orelse jsonU64(obj, "output_tokens");
+    const pt = input orelse 0;
+    const ct = output orelse 0;
+    const reported = jsonU64(obj, "total_tokens") orelse 0;
+    const tt = @max(reported, pt +| ct);
+    if (tt == 0) return .{};
 
     var cached: u64 = 0;
     if (obj.get("prompt_tokens_details")) |pd| {
@@ -1111,6 +1134,7 @@ fn parseUsageValue(val: std.json.Value) Usage {
         .prompt_tokens = pt,
         .completion_tokens = ct,
         .total_tokens = tt,
+        .partial = (input == null or output == null) and reported < tt,
         .cached_tokens = cached,
         .reasoning_tokens = reasoning,
         .tokens_per_sec = tps,
@@ -1364,6 +1388,9 @@ test "request retries: Retry-After, backoff and shared deadline are bounded" {
     short.begin(io, 50);
     short.begin(io, 30000);
     try std.testing.expect(short.delay(io, 0) == null);
+    var task = Retry{ .deadline = retry.deadline };
+    task.begin(io, 50);
+    try std.testing.expect(task.delay(io, 0) == null);
     var disabled = Retry{ .max_retries = 0 };
     disabled.begin(io, 30000);
     try std.testing.expect(disabled.delay(io, 0) == null);
