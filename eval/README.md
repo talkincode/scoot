@@ -10,6 +10,7 @@ zig build -Doptimize=ReleaseSmall
 python3 eval/session_smoke.py
 python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
+python3 eval/p3_smoke.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -32,6 +33,8 @@ python3 eval/run.py --json
 The offline agent suite exercises JSON and SSE recovery, rejected partial tool batches, output recall, redaction, cache opt-out, budget feedback, compaction and pin replay. It checks the full and minimal tool profiles and runs a local stdio MCP fixture through discovery, repeat calls and readonly enforcement. Pass a binary path as the first argument to test a separate build. Run `zig build test` for the MCP approval hook and denial checks.
 
 The offline recovery suite kills a CLI process after a shell write, checks the missing receipt and verifies that recovery never repeats the write. It also covers active locks, turn limits, denied calls, failed transcript saves and offline acknowledgment. Run `python3 eval/recovery_smoke.py /path/to/scoot` to check a separate build.
+
+The offline P3 suite checks SSE null keepalives, reused tool indexes and rejection of ambiguous batches. It tests shell group cleanup on timeout and termination, masking of partial output and deadlines after both pipes close. It also covers concurrent turns, stale TUI sessions, `/clear`, physical directory matching, project skill trust and explicit resume of legacy transcripts. Pass a binary path to `python3 eval/p3_smoke.py` to test a separate build.
 
 ## Cases
 

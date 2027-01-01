@@ -59,6 +59,7 @@ jobs:
           python3 eval/session_smoke.py
           python3 eval/agent_smoke.py
           python3 eval/recovery_smoke.py
+          python3 eval/p3_smoke.py
           zig build run -- --version
 
       - name: Android ARM64 PIE and bionic signal ABI

@@ -45,11 +45,19 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 使用 Zig 0.17.0、Android NDK 28.2.13676358 执行 `make android-arm64`，产物为 `zig-out/android-arm64/bin/scoot`，通过系统的 `/system/bin/linker64` 动态链接 bionic。Linux musl 的静态产物和体积预算单独验证。详见 [Android 构建及单轮 CLI 约定](android.md)。
 
+`scoot -c` 只续聊当前物理目录最近保存的会话，找不到时新建。指向同一目录的符号链接共享会话范围。跨目录请用 `--resume <id>`，工具在当前目录执行，会话仍归属原目录。缺少目录信息的旧记录需先显式续聊并保存，绑定当前目录后才能用 `-c` 选中。
+
+每轮对话（含纯文本回复）持有 `state/<id>.turn.lock` 直到保存完毕。锁文件会保留，与恢复日志 `.pending` 分开。遇到 `SessionBusy` 请等当前轮结束。遇到 `SessionReloadRequired` 请在 TUI 用 `/resume <id>` 重新加载，或用 `--resume <id>` 重新启动。TUI 的 `/clear` 会在当前目录新建会话，保留原记录。
+
 单轮执行返回 `3` 且标准错误含 `SessionSaveFailed` 时，回复已输出，但本轮上下文没有保存。请保留回复，核对上次保存的记录，避免自动重发。脚本应按明确的会话 ID 恢复，并确保每个会话同时只有一个写入者。
 
 ## 长任务与回复恢复
 
 模型因输出上限截断正文时，Scoot 会自动续写。空回复会触发重试。每条回复最多追加两次请求，均计入 `max_turns`。续写期间禁用工具。包含工具调用的截断批次会在执行前报错。如果前面已有完成的批次，手动重试前请先核对它们的执行结果。
+
+Scoot 忽略 SSE 的 `data: null` 保活事件，优先按调用 ID 合并工具调用片段，只在归属唯一时按 `index` 匹配。如果片段归属有歧义，整批调用都会在执行前被拒绝。
+
+`bash` 的超时限制覆盖输出读取和等待 Shell 退出，即使两个输出流都已关闭也有效。超时或输出超限时，Scoot 会终止命令所在的独立进程组。超时结果会保留已收集的标准输出和标准错误预览，限制长度并遮盖已知密钥。CLI 处理 SIGINT 或 SIGTERM 时会先清理进程组，无法确认终止时保留待核验记录。主动脱离进程组的子进程可能继续运行。Scoot 自身被 `SIGKILL` 强制结束时也无法清理命令。
 
 工具输出过长时，预览中可能会出现 `[recall output_id=…]`。模型可用 `recall` 携带该 ID 搜索关键词，或按起始行号（从 1 开始）和行数回查，恢复同一会话后仍可用。缓存会遮盖已知密钥，以明文保存在 `state/sessions/<id>.outputs/`，每个会话最多 8 条，每条上限 2 MiB。条目 7 天后失效，该会话下次写入缓存时清理。在 `[tools]` 下设置 `cache_outputs = false` 可关闭缓存，已有文件和常规会话记录会保留。
 
@@ -69,6 +77,8 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 ### 可选的精简工具配置
 
 使用 `--tool-profile minimal` 或在 `[agent]` 中设置 `tool_profile = "minimal"`，可缩短默认系统提示并减少内置工具。精简模式禁用 `outline` 和 `http_request`，非只读模式下还会禁用 `grep` 和 `glob`。原有权限、技能和 MCP 配置继续生效。要限制写入和 Shell 访问，请使用 `--readonly`。默认配置为 `full`，可用 `--tool-profile full` 临时恢复。
+
+在 `[skills]` 下设置 `trusted_project_dirs = ["/absolute/physical/project"]`，仅在物理路径完全匹配时自动发现项目技能。设为 `[]` 可关闭项目自动发现，省略时沿用 `include_project_skills` 的行为。用户级技能和显式配置的额外路径不受影响。
 
 ### 可选进度事件
 

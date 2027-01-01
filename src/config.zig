@@ -183,6 +183,8 @@ pub const Tools = struct {
 pub const Skills = struct {
     enabled: bool = true,
     include_project_skills: bool = true,
+    /// Omitted preserves discovery. An explicit empty list trusts no projects.
+    trusted_project_dirs: ?[]const []const u8 = null,
     include_agents_skills: bool = true,
     extra_paths: []const []const u8 = &.{},
 };
@@ -565,11 +567,21 @@ pub const Config = struct {
         return list.items;
     }
 
-    pub fn skillPaths(self: Config, arena: std.mem.Allocator) ![]const []const u8 {
-        var list: std.ArrayList([]const u8) = .empty;
-        if (self.skills.include_project_skills) {
-            try list.append(arena, ".agents/skills");
+    fn projectSkills(self: Config, arena: std.mem.Allocator, io: std.Io) !?[]const u8 {
+        if (!self.skills.include_project_skills) return null;
+        const allowed = self.skills.trusted_project_dirs orelse return ".agents/skills";
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const here = buf[0 .. std.Io.Dir.cwd().realPath(io, &buf) catch return null];
+        for (allowed) |entry| {
+            if (std.mem.eql(u8, entry, here))
+                return try std.fs.path.join(arena, &.{ here, ".agents/skills" });
         }
+        return null;
+    }
+
+    pub fn skillPaths(self: Config, arena: std.mem.Allocator, io: std.Io) ![]const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        if (try self.projectSkills(arena, io)) |path| try list.append(arena, path);
         if (self.skills.include_agents_skills) {
             if (self.dirs.agents_skills_dir) |d| try list.append(arena, d);
         }
@@ -730,4 +742,33 @@ test "legacy JSON and TOML share profile validation, defaults and MCP decoding" 
     try std.testing.expectError(error.InvalidToolProfile, Config.parseJsonConfig(a, dirs, "{\"agent\":{\"tool_profile\":\"other\"}}"));
     try std.testing.expectError(error.InvalidConfig, Config.parseJsonConfig(a, dirs, "{\"agent\":{\"max_turns\":-1}}"));
     try std.testing.expectError(error.InvalidConfig, Config.parseJsonConfig(a, dirs, "{"));
+}
+
+test "config: project skill trust requires an exact cwd and preserves user paths" {
+    const io = std.testing.io;
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var dirs = try paths.Paths.fromHome(arena, "/home/test/.scoot");
+    dirs.agents_skills_dir = "/home/test/.agents/skills";
+    var cfg = try Config.parseTomlConfig(arena, dirs,
+        \\[skills]
+        \\trusted_project_dirs = []
+        \\extra_paths = ["/shared"]
+    , null);
+    const user = try cfg.skillPaths(arena, io);
+    try std.testing.expectEqual(@as(usize, 3), user.len);
+    try std.testing.expectEqualStrings(dirs.agents_skills_dir.?, user[0]);
+    try std.testing.expectEqualStrings(dirs.skills_dir, user[1]);
+    try std.testing.expectEqualStrings("/shared", user[2]);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const here = buf[0..try std.Io.Dir.cwd().realPath(io, &buf)];
+    cfg.skills.trusted_project_dirs = &.{here[0 .. here.len - 1]};
+    try std.testing.expect((try cfg.projectSkills(arena, io)) == null);
+    cfg.skills.trusted_project_dirs = &.{here};
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ here, ".agents/skills" }), (try cfg.skillPaths(arena, io))[0]);
+    cfg.skills.include_project_skills = false;
+    try std.testing.expect((try cfg.projectSkills(arena, io)) == null);
+    cfg.skills = .{};
+    try std.testing.expectEqualStrings(".agents/skills", (try cfg.skillPaths(arena, io))[0]);
 }

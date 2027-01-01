@@ -141,10 +141,12 @@ pub const Log = struct {
 
     pub fn format(self: Log, arena: Allocator, r: tools.Result) ![]const u8 {
         const cap = if (self.recall_budget == 0) 10000 else @min(self.recall_budget, 10000);
-        if (r.timed_out) return clippedPrefix("Command timed out and was terminated.", cap);
         var result: std.Io.Writer.Allocating = .init(arena);
         const w = &result.writer;
-        try w.print("exit_code={d}", .{r.exit_code});
+        if (r.timed_out)
+            try w.writeAll("Command timed out and was terminated.")
+        else
+            try w.print("exit_code={d}", .{r.exit_code});
         if (cap < 64) return clippedPrefix(result.written(), cap);
         const env_values = if (self.env) |env| try secret.collectSecretEnvValues(arena, env, &.{}) else &.{};
         const out = try clean(arena, try obs.stripAnsi(arena, r.stdout), self.secrets, env_values);

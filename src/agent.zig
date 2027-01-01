@@ -380,14 +380,15 @@ pub const Agent = struct {
     pub fn run(self: *Agent, backing: std.mem.Allocator, sess: *session.Session) ![]const u8 {
         if (sess.needs_reload) return error.SessionReloadRequired;
         const recovering = sess.journal.recovering;
-        if (self.sessions_dir) |dir| {
-            if (!recovering) try recovery.requireClear(self.io, dir, sess.id);
-        }
         // A completion callback can explicitly cancel between turns. Keep
         // ownership until the caller saves a cancellation reply or closes
         // the session. Other failures leave a journal for reconciliation.
         var cancelled = false;
         errdefer if (!cancelled) sess.interrupt();
+        if (self.sessions_dir) |dir| {
+            try sess.beginTurn(self.io, dir);
+            if (!recovering) try recovery.requireClear(self.io, dir, sess.id);
+        }
         var progress: Progress = .{ .started = .now(self.io, .awake) };
         var partial: std.ArrayList(u8) = .empty;
         defer partial.deinit(backing);
@@ -540,6 +541,8 @@ pub const Agent = struct {
 
                 record.status = .returned;
                 const output = self.execTool(arena, sess, tc.name, tc.arguments, &progress, &record) catch |err| blk: {
+                    // An unconfirmed group shutdown must leave the intent unknown.
+                    if (err == error.CommandTerminationFailed) return err;
                     record.status = .@"error";
                     break :blk try toolErrorText(arena, err);
                 };
