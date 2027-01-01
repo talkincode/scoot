@@ -18,7 +18,7 @@
 - **现代化 LLM 接入**：原生 OpenAI Chat Completions（`/v1/chat/completions`）+ 原生 `tools` / `tool_calls` + SSE 流式传输，单轮支持多工具调用。
 - **持久化 MCP 客户端**。只读任务不启动 MCP 进程，也不向 MCP 服务发请求。普通任务会复用 stdio 进程或 HTTP 会话。服务较多时，模型先看到服务名，再通过 `mcp_search` 按需连接。
 - **本地加密保险库（Vault）**：使用 `XChaCha20-Poly1305` AEAD 加密存储机密于 `~/.scoot/vault.enc`（默认自动生成本机 `0600` 密钥文件，设置 `SCOOT_VAULT_PASSPHRASE` 时自动切换 PBKDF2-HMAC-SHA256 口令派生）。支持 CLI 隐藏回显输入（`scoot vault set <name>`）、管道写入以及 TUI 掩码输入（`/vault set <name>`），在 `config.toml`、MCP 环境变量/请求头及 `http_request` 工具中均可通过 `vault:<name>` 或 `value_vault` 按名引用，并自动脱敏审计日志。
-- **实用内置工具集**：`bash`（保留业务 CLI 环境变量，仅剥离 Scoot 自身 `api_key_env`）、`file_read`（带 1-based 行号）、`file_write`（自动创建父目录）、`file_edit`、`grep`（支持目录递归与单文件）、`glob`、`outline`、`http_request`、`skill`（默认自动加载 `~/.agents/skills` 与 `.agents/skills`）、`recall`。
+- **实用内置工具集**：`bash`（保留业务 CLI 环境变量，仅剥离 Scoot 自身 `api_key_env`）、`file_read`（行号从 1 开始，读到末行时用 `[final newline=yes]` 或 `[final newline=no]` 标记是否以换行结束）、`file_write`（自动创建父目录）、`file_edit`、`grep`（支持目录递归与单文件）、`glob`、`outline`、`http_request`、`skill`（默认自动加载 `~/.agents/skills` 与 `.agents/skills`）、`recall`。
 
 ## 快速开始
 
@@ -53,6 +53,8 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 用 `scoot session fork <id>` 离线分叉已完成的会话。命令输出新 ID，可用 `scoot --resume <新 ID>` 继续。在 TUI 输入 `/fork` 会立即切换到新会话。副本保留完整对话，绑定当前物理目录。原会话不变。输出缓存和临时审批不会复制。请先处理待恢复的工具操作。分叉不会复制、修改或回滚工作目录里的文件，也不会撤销外部请求。
 
+每批工具调用都必须有顺序和 ID 对应的回执。缺失、重复、孤立或错配的回执会让会话从列表及 `-c` 候选中排除。显式查看、续聊、恢复或分叉会返回 `InvalidSessionLog`，原始文件保持不变，工具不会重放。不同批次可以复用 ID。
+
 ## 长任务与回复恢复
 
 可在 `[agent]` 中为每次用户请求设置两项独立限制。两者默认均为 `0`，表示关闭。继续同一会话时，新请求重新计数。
@@ -67,6 +69,8 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 暂时性 HTTP 429、500、502、503、504 最多重试两次，分别等待 200 和 400 毫秒。整数秒 `Retry-After` 会延长等待，超过 5 秒、格式不支持或剩余时间不足时直接返回错误。压缩、等待和重发共享本次请求的 `backend.timeout_ms`。认证失败、额度不足、单纯的 HTTP 413 或流式响应中断不会触发重试。只重发当前模型请求，不重新运行工具。
 
 Scoot 忽略 SSE 的 `data: null` 保活事件，优先按调用 ID 合并工具调用片段，只在归属唯一时按 `index` 匹配。如果片段归属有歧义，整批调用都会在执行前被拒绝。
+
+SSE 支持多行 `data:`，每个事件的正文上限为 8 MiB。仅当网关在首轮明确以 HTTP 400 或 422 拒绝 `stream_options`，且尚无输出或工具执行时，Scoot 才会去掉该参数，在原时限内重试一次。本次任务后续请求沿用兼容模式。启用 `max_total_tokens` 时改用非流式 JSON，用量不足以核算总数时仍会停止。
 
 每次请求只支持一个候选。请省略 `extra_body` 中的 `n` 或设为整数 `1`。候选的 `index` 可省略或为整数 `0`，同一候选仍可调用多个工具。JSON 回复即使来自流式请求，也必须有有效的 `finish_reason`。顶层 `error` 非空、多候选或结束后追加候选数据都会阻止工具执行。SSE 仍支持仅用 `[DONE]` 结束，以及 `choices` 为空数组的用量尾帧。出错前已显示的流式文本仍可见。
 
@@ -109,7 +113,11 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 
 ### 可选进度事件
 
-本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收 `usage`、`compacted` 和 `tool_result` 事件。事件只包含计数和工具回执，省略工具参数、输出和模型文本。省略 `events` 时仍然每次请求只返回一行。
+本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收进度。省略 `events` 时每次请求只返回一行。进度事件只含元数据，不带提示、模型文本、工具参数或输出。
+
+- `retry` 给出重试原因 `reason` 和计划等待的毫秒数 `wait_ms`。另有 `compacted` 和 `tool_result` 事件。
+- `usage` 中的 `prompt`、`completion`、`cached` 属于当前轮，`total` 为累计已知用量。仅当 `cached_known` 为真时才使用缓存数。优先采用 `prompt_tokens_details.cached_tokens`（包括零），缺少该字段时识别 `prompt_cache_hit_tokens`。缺失、无效或大于输入的缓存数均视为未知。
+- `terminal` 在任务结束时报告 `status`（`success` 或 `error`）、`total`、`usage_complete` 和整个任务的 `cached_known`。只有 `usage_complete` 为真时，累计数才代表完整用量。最终回复或错误仍在下一行。
 
 ## 多模型配置与切换
 

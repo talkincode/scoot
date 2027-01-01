@@ -733,19 +733,21 @@ const UiState = struct {
         }
         if (std.mem.eql(u8, cmd, "/usage")) {
             const u = self.ctx.ag.usage;
-            if (!u.has_usage) {
+            if (u.requests == 0) {
                 try self.addBlock(.notice, "Usage", "No token usage recorded yet in this session.");
                 return;
             }
             var buf: [512]u8 = undefined;
-            const cache_pct: u64 = if (u.prompt_tokens > 0) (u.cached_tokens * 100) / u.prompt_tokens else 0;
             var aw_u: std.Io.Writer.Allocating = .init(gpa);
             defer aw_u.deinit();
             const uw = &aw_u.writer;
-            try uw.print(
-                "Requests:   {d}\nPrompt:     {d} (cached: {d}, {d}%)\nCompletion: {d} (reasoning: {d})\nTotal:      {d}\n",
-                .{ u.requests, u.prompt_tokens, u.cached_tokens, cache_pct, u.completion_tokens, u.reasoning_tokens, u.total_tokens },
-            );
+            if (u.partial) try uw.writeAll("Incomplete usage. Counts cover reported tokens only.\n");
+            try uw.print("Requests:   {d}\nPrompt:     {d}", .{ u.requests, u.prompt_tokens });
+            if (u.cached_known) {
+                const pct = if (u.prompt_tokens > 0) (u.cached_tokens *| 100) / u.prompt_tokens else 0;
+                try uw.print(" (cached: {d}, {d}%)", .{ u.cached_tokens, pct });
+            } else try uw.writeAll(" (cached: ?)");
+            try uw.print("\nCompletion: {d} (reasoning: {d})\nTotal:      {d}\n", .{ u.completion_tokens, u.reasoning_tokens, u.total_tokens });
             if (self.ctx.client.params.context_window) |cw| {
                 const ctx_pct: u64 = if (cw > 0) (self.ctx.ag.last_turn_prompt_tokens * 100) / cw else 0;
                 try uw.print("Last ctx:   {d} / {d} tokens ({d}%)\n", .{ self.ctx.ag.last_turn_prompt_tokens, cw, ctx_pct });

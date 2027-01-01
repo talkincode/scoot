@@ -235,10 +235,12 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(any(req["stream"] for req in self.model.requests))
         rows = [json.loads(line) for line in p.stdout.splitlines()]
         self.assertEqual([r.get("event") for r in rows],
-                         ["usage", "tool_result", "tool_result", "compacted", "usage", None, None], p)
+                         ["usage", "tool_result", "tool_result", "compacted", "usage", "terminal", None, None], p)
         self.assertEqual(rows[2]["receipt"]["code"], 0)
         self.assertEqual(rows[2]["receipt"]["session_id"], rows[-2]["session_id"])
         self.assertEqual(rows[4]["total"], 742)
+        self.assertEqual(rows[5], {"event": "terminal", "status": "success", "total": 742,
+                                   "usage_complete": True, "cached_known": True})
         self.assertEqual([r["reply"] for r in rows[-2:]], ["done", "normal"])
         self.assertFalse(list(self.sessions.glob("*.pending")))
 

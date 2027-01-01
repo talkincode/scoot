@@ -153,6 +153,12 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     defer run_arena_state.deinit();
     const arena = run_arena_state.allocator();
 
+    // The final model reply alone does not imply that the run was saved.
+    var ag = state.agent_template;
+    var failed = false;
+    defer if (options.event_sink) |sink| sink.emitRun(.{ .terminal = .{ .failed = failed, .usage = ag.usage } });
+    errdefer failed = true;
+
     const sid = try session.newId(arena, state.io, "api");
     var sess = session.Session.init(sid);
     sess.turn.state_dir = state.dirs.state_dir;
@@ -166,7 +172,6 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     }
     try sess.append(arena, .user, goal);
 
-    var ag = state.agent_template;
     ag.skills = refs;
     ag.events = options.event_sink;
     ag.stream = options.stream orelse (options.event_sink != null);

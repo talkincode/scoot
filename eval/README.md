@@ -17,6 +17,8 @@ python3 eval/fork_smoke.py
 python3 eval/profile_ab_test.py
 python3 eval/p6_protocol_smoke.py
 python3 eval/p6_history_smoke.py
+python3 eval/p7_session_smoke.py
+python3 eval/p7_gateway_smoke.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -48,6 +50,8 @@ The P5 suites check task deadlines and cumulative token limits, CLI and TUI sess
 
 The P6 suites use a loopback gateway. `p6_protocol_smoke.py` checks JSON and SSE completion, error handling and single-choice execution. `p6_history_smoke.py` checks long session rows, UTF-8 titles and paged recall after compaction. Each accepts an optional binary path as its first argument.
 
+The P7 suites run offline against a separate binary or the default build. `p7_session_smoke.py` checks receipt validation, fork and recovery without replay. `p7_gateway_smoke.py` checks multiline SSE and size limits, bounded compatibility retries, usage and terminal events, and the final newline marker.
+
 ## Compare tool profiles on a local model
 
 ```sh
@@ -57,11 +61,19 @@ python3 eval/profile_ab.py --model Qwen4-35B-A3B-4bit \
 
 Repeat `--model` for another model on the same server. Each trial pairs `full` and `minimal` on a lookup, an exact edit and a two-file join. The order alternates by case and trial. Each attempt starts a fresh `scoot serve` with an isolated home and working directory, skills disabled, no MCP, temperature zero and an eight-turn limit. The timeout bounds each attempt in seconds. The grader checks the answer or the exact files on disk independently of the model’s claim.
 
+Use the optional matrix to vary the system prompt independently of the tools. For example, run all six tasks in each of the eight conditions with this command.
+
+```sh
+python3 eval/profile_ab.py --model Qwen4-35B-A3B-4bit --matrix --feedback both > /tmp/scoot-matrix.json
+```
+
+`--matrix` crosses both captured system prompts with both native tool profiles. The proxy swaps only the system prompt for the crossed pairs. `--feedback visible` keeps the final newline marker (default), `hidden` removes it from file read headers, and `both` runs each condition twice with identical inputs. File contents and writes stay byte-exact. The extra tasks cover copying a new file (`copy`), following a route across directories (`cross`) and following ten linked files (`long`, up to 16 turns). Their inputs vary by trial. Use repeated `--case` options to select tasks, including the original `lookup`, `edit` and `join`.
+
 The runner accepts only a loopback HTTP Chat Completions endpoint. A local proxy leaves tool definitions intact and rejects an entire proposed batch before dispatch if it contains shell, HTTP, paths outside the fixtures or other unsupported operations. Only native file and search tools are allowed. These short tasks measure file work. Model warm-up and shared backend caches can affect results, so compare multiple trials before changing defaults.
 
-JSON contains per-attempt `tasks` and a `summary` grouped by model and profile. Accounting uses `serve` usage events and tool receipts. `uncached_per_success` divides all prompt tokens minus cached tokens **including failed attempts** by the number of passes. Seconds and repeats per success use the same denominator. Repeats count subsequent calls with the same tool and normalized JSON arguments within an attempt. The report omits arguments, answers and price estimates.
+JSON contains per-attempt `tasks` and a `summary` grouped by model, tool profile, prompt profile and feedback mode. Accounting uses `serve` usage events and tool receipts. `uncached_per_success` divides all prompt tokens minus cached tokens **including failed attempts** by the number of passes. Seconds and repeats per success use the same denominator. Repeats count subsequent calls with the same tool and normalized JSON arguments within an attempt. The report omits arguments, answers and price estimates.
 
-Missing usage makes the affected totals `null`. Each task retains its last reported cumulative `observed_total` when available. Missing `prompt_tokens_details.cached_tokens` leaves cached and uncached counts unknown. Zero passes give `null` per-success metrics.
+Missing usage makes the affected totals `null`. Each task retains its last reported cumulative `observed_total` when available. A missing `prompt_tokens_details.cached_tokens` falls back to `prompt_cache_hit_tokens`. Unknown or invalid counts leave cached and uncached metrics null. An explicit nested zero is known. Zero passes give `null` per-success metrics.
 
 ## Cases
 

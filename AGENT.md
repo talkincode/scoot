@@ -45,6 +45,8 @@ python3 eval/fork_smoke.py                                    # CLI and TUI sess
 python3 eval/profile_ab_test.py                               # Paired evaluation and usage accounting
 python3 eval/p6_protocol_smoke.py                             # Completion checks and choice isolation
 python3 eval/p6_history_smoke.py                              # Long sessions and transcript recall
+python3 eval/p7_session_smoke.py                              # Validate tool batches on resume and fork
+python3 eval/p7_gateway_smoke.py                              # SSE, request fallback, usage and file feedback
 make eval                                                     # Full 11-case E2E + size gate
 python3 eval/run.py --skip-static                             # Fast live E2E loop
 ```

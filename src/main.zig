@@ -837,11 +837,12 @@ fn runOneShot(
         try recoveryHint(err_out, io, cfg.dirs.sessions_dir, prep.sess.id);
         return error.SessionSaveFailed;
     };
-    if ((opts.show_usage or opts.trace) and ag.usage.has_usage) {
+    if ((opts.show_usage or opts.trace) and ag.usage.requests != 0) {
         const u = ag.usage;
+        var cached: [20]u8 = undefined;
         try err_out.print(
-            "\x1b[90m[usage] requests={d} prompt={d} (cached={d}) completion={d} (reasoning={d}) total={d} speed={d:.1}tok/s\x1b[0m\n",
-            .{ u.requests, u.prompt_tokens, u.cached_tokens, u.completion_tokens, u.reasoning_tokens, u.total_tokens, u.tokens_per_sec },
+            "\x1b[90m[usage] requests={d} prompt={d} (cached={s}) completion={d} (reasoning={d}) total={d} usage_complete={} speed={d:.1}tok/s\x1b[0m\n",
+            .{ u.requests, u.prompt_tokens, u.cacheLabel(&cached), u.completion_tokens, u.reasoning_tokens, u.total_tokens, !u.partial, u.tokens_per_sec },
         );
         try err_out.flush();
     }
@@ -1397,12 +1398,25 @@ fn runSchedulerLoop(
 fn serveEvent(ctx: *anyopaque, ev: scoot.agent.Event) void {
     const out: *Io.Writer = @ptrCast(@alignCast(ctx));
     switch (ev) {
-        .usage => |u| out.print("{{\"event\":\"usage\",\"turn\":{d},\"prompt\":{d},\"completion\":{d},\"cached\":{d},\"total\":{d}}}\n", .{
-            u.turn, u.turn_usage.prompt_tokens, u.turn_usage.completion_tokens, u.turn_usage.cached_tokens, u.total_usage.total_tokens,
+        .usage => |u| out.print("{{\"event\":\"usage\",\"turn\":{d},\"prompt\":{d},\"completion\":{d},\"cached\":{d},\"cached_known\":{},\"total\":{d},\"usage_complete\":{}}}\n", .{
+            u.turn, u.turn_usage.prompt_tokens, u.turn_usage.completion_tokens, u.turn_usage.cached_tokens, u.turn_usage.cached_known, u.total_usage.total_tokens, !u.total_usage.partial,
         }) catch return,
         .compacted => |c| out.print("{{\"event\":\"compacted\",\"turn\":{d},\"used_bytes\":{d}}}\n", .{ c.turn, c.used_bytes }) catch return,
         .tool_result => |r| out.print("{{\"event\":\"tool_result\",\"receipt\":{f}}}\n", .{std.json.fmt(r.receipt orelse return, .{})}) catch return,
         else => return,
+    }
+    out.flush() catch {};
+}
+
+fn serveRunEvent(ctx: *anyopaque, ev: scoot.agent.RunEvent) void {
+    const out: *Io.Writer = @ptrCast(@alignCast(ctx));
+    switch (ev) {
+        .retry => |r| out.print("{{\"event\":\"retry\",\"turn\":{d},\"reason\":\"{s}\",\"wait_ms\":{d}}}\n", .{
+            r.turn, @tagName(r.notice.reason), r.notice.wait_ms,
+        }) catch return,
+        .terminal => |t| out.print("{{\"event\":\"terminal\",\"status\":\"{s}\",\"total\":{d},\"usage_complete\":{},\"cached_known\":{}}}\n", .{
+            if (t.failed) "error" else "success", t.usage.total_tokens, t.usage.has_usage and !t.usage.partial, t.usage.cached_known,
+        }) catch return,
     }
     out.flush() catch {};
 }
@@ -1450,7 +1464,7 @@ fn runServe(
             else
                 null;
             const events = if (req.params) |p| (if (p == .object) p.object.get("events") else null) else null;
-            const sink = scoot.agent.EventSink{ .ctx = out, .emitFn = serveEvent };
+            const sink = scoot.agent.EventSink{ .ctx = out, .emitFn = serveEvent, .runFn = serveRunEvent };
             if (goal == null) {
                 try out.writeAll("{\"ok\":false,\"error\":\"missing_goal\"}\n");
             } else if (scoot.api.runDetailedWithOptions(rt, goal.?, .{

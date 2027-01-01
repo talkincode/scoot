@@ -35,10 +35,16 @@ pub const Message = struct {
     tool_calls: []const ToolCall = &.{},
 };
 
+pub const RetryNotice = struct {
+    reason: enum { rate_limit, server_error, context_length_exceeded, stream_options, length, blank },
+    wait_ms: u32 = 0,
+};
+
 pub const StreamSink = struct {
     ctx: *anyopaque,
     on_reasoning: ?*const fn (*anyopaque, []const u8) void = null,
     on_content: ?*const fn (*anyopaque, []const u8) void = null,
+    on_retry: ?*const fn (*anyopaque, RetryNotice) void = null,
 
     pub fn emitReasoning(self: StreamSink, chunk: []const u8) void {
         if (chunk.len == 0) return;
@@ -58,12 +64,19 @@ pub const ChatOptions = struct {
     sink: ?StreamSink = null,
     retry: ?*Retry = null,
     remaining_tokens: ?u64 = null,
+
+    fn notifyRetry(self: ChatOptions, notice: RetryNotice) void {
+        if (self.sink) |sink| if (sink.on_retry) |emit| emit(sink.ctx, notice);
+    }
 };
 
 /// One budget per completion, shared with a possible smaller-context request.
 /// This state is local only. It is never serialized into a Chat Completions body.
 pub const Retry = struct {
     max_retries: u32 = 2,
+    // A capability fallback is allowed only before the first completion.
+    // Carry the chosen mode through compaction and subsequent tool turns.
+    stream_options: enum { probe, keep, omit } = .probe,
     context_overflow: bool = false,
     rejected_size: ?usize = null,
     used: u8 = 0,
@@ -294,21 +307,33 @@ pub const Usage = struct {
     completion_tokens: u64 = 0,
     total_tokens: u64 = 0,
     cached_tokens: u64 = 0,
+    cached_known: bool = false,
     reasoning_tokens: u64 = 0,
     tokens_per_sec: f64 = 0,
     requests: u32 = 0,
     has_usage: bool = false,
     partial: bool = false,
 
+    pub fn cacheLabel(self: Usage, buf: *[20]u8) []const u8 {
+        if (!self.cached_known) return "?";
+        return std.fmt.bufPrint(buf, "{d}", .{self.cached_tokens}) catch unreachable;
+    }
+
     pub fn add(self: *Usage, other: Usage) void {
-        if (!other.has_usage) return;
+        // Count completions even if the gateway omits their usage. A known
+        // later count must not turn an unknown cumulative cost into zero.
+        self.cached_known = other.has_usage and other.cached_known and (self.requests == 0 or self.cached_known);
+        self.requests +|= @max(other.requests, 1);
+        if (!other.has_usage) {
+            self.partial = true;
+            return;
+        }
         self.prompt_tokens +|= other.prompt_tokens;
         self.completion_tokens +|= other.completion_tokens;
         self.total_tokens +|= other.total_tokens;
         self.cached_tokens +|= other.cached_tokens;
         self.reasoning_tokens +|= other.reasoning_tokens;
         if (other.tokens_per_sec > 0) self.tokens_per_sec = other.tokens_per_sec;
-        self.requests +|= if (other.requests > 0) other.requests else 1;
         self.has_usage = true;
         self.partial = self.partial or other.partial;
     }
@@ -362,12 +387,15 @@ pub const Client = struct {
         self: *Client,
         arena: std.mem.Allocator,
         messages: []const Message,
-        opts: ChatOptions,
+        options: ChatOptions,
     ) !Completion {
+        var opts = options;
         var local_retry: Retry = .{};
         const retry = opts.retry orelse &local_retry;
         retry.begin(self.io, self.timeout_ms);
-        const body = buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body) catch |err| {
+        opts.retry = retry;
+        if (retry.stream_options == .omit and opts.remaining_tokens != null) opts.stream = false;
+        var body = buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body) catch |err| {
             self.clearLastError();
             return err;
         };
@@ -377,6 +405,7 @@ pub const Client = struct {
             const smaller = retry.context_overflow and body.len < size;
             retry.context_overflow = false;
             if (!smaller) return error.BackendError;
+            opts.notifyRetry(.{ .reason = .context_length_exceeded });
         }
         self.clearLastError();
         const trimmed_base = std.mem.trimEnd(u8, self.base_url, "/");
@@ -413,8 +442,20 @@ pub const Client = struct {
                     retry.rejected_size = body.len;
                     break result;
                 },
+                .stream_options => {
+                    if (!opts.stream or retry.stream_options != .probe) break result;
+                    const wait_ms = if (result.retry_after == 0) 0 else retry.delay(self.io, result.retry_after) orelse break result;
+                    retry.stream_options = .omit;
+                    // A token budget needs a usage-bearing response. Do not
+                    // start a stream whose usage trailer we cannot request.
+                    if (opts.remaining_tokens != null) opts.stream = false;
+                    body = try buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body);
+                    opts.notifyRetry(.{ .reason = .stream_options, .wait_ms = wait_ms });
+                    if (wait_ms > 0) try self.io.sleep(.fromMilliseconds(wait_ms), .awake);
+                },
                 .transient => {
                     const ms = retry.delay(self.io, result.retry_after) orelse break result;
+                    opts.notifyRetry(.{ .reason = if (result.status == 429) .rate_limit else .server_error, .wait_ms = ms });
                     try self.io.sleep(.fromMilliseconds(ms), .awake);
                 },
             }
@@ -455,7 +496,30 @@ pub const Client = struct {
     }
 };
 
-const Failure = enum { terminal, transient, context };
+const Failure = enum { terminal, transient, context, stream_options };
+
+fn rejectsStreamOptions(detail: std.json.ObjectMap) bool {
+    // A mention in arbitrary prose, an invalid value or a different
+    // parameter never authorizes changing the request.
+    const p = detail.get("param") orelse std.json.Value.null;
+    if (p != .null) {
+        if (p != .string or !std.mem.eql(u8, p.string, "stream_options")) return false;
+        for ([_][]const u8{ "code", "type" }) |key| {
+            const code = detail.get(key) orelse continue;
+            if (code == .string and (std.mem.eql(u8, code.string, "unsupported_parameter") or
+                std.mem.eql(u8, code.string, "unknown_parameter"))) return true;
+        }
+    }
+    const msg = detail.get("message") orelse return false;
+    if (msg != .string) return false;
+    const text = std.mem.trim(u8, msg.string, " .\r\n");
+    for ([_][]const u8{ "unsupported parameter: ", "unknown parameter: ", "unrecognized request argument supplied: " }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(text, prefix) and
+            std.mem.eql(u8, std.mem.trim(u8, text[prefix.len..], "'\"\x60"), "stream_options")) return true;
+    }
+    return std.ascii.eqlIgnoreCase(text, "stream_options is not supported") or
+        std.ascii.eqlIgnoreCase(text, "stream_options not supported");
+}
 
 fn accountError(text: []const u8) bool {
     for ([_][]const u8{ "quota", "billing", "balance", "credit", "authentication", "unauthorized", "invalid_api_key", "permission_denied" }) |word| {
@@ -486,6 +550,7 @@ fn classifyFailure(arena: std.mem.Allocator, status: u16, raw: []const u8) Failu
         if (!std.mem.eql(u8, key, "message") and std.mem.eql(u8, field.string, "context_length_exceeded"))
             return if (fallback == .terminal) .context else .terminal;
     }
+    if ((status == 400 or status == 422) and rejectsStreamOptions(detail.object)) return .stream_options;
     return fallback;
 }
 
@@ -648,7 +713,9 @@ pub fn buildRequestBody(
     try w.writeAll("{\"model\":");
     try jsonio.writeString(w, model);
     if (opts.stream) {
-        try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+        try w.writeAll(",\"stream\":true");
+        if (opts.retry == null or opts.retry.?.stream_options != .omit)
+            try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
     } else {
         try w.writeAll(",\"stream\":false");
     }
@@ -778,7 +845,7 @@ fn isReservedRequestField(key: []const u8) bool {
         std.mem.eql(u8, key, "stream_options");
 }
 
-const max_tool_calls = 64;
+pub const max_tool_calls = 64;
 
 fn toolId(item: std.json.ObjectMap) ![]const u8 {
     const raw = item.get("id") orelse return "";
@@ -789,7 +856,7 @@ fn toolId(item: std.json.ObjectMap) ![]const u8 {
     };
 }
 
-fn hasCallId(calls: []const ToolCall, id: []const u8) bool {
+pub fn hasCallId(calls: []const ToolCall, id: []const u8) bool {
     for (calls) |call| if (std.mem.eql(u8, call.id, id)) return true;
     return false;
 }
@@ -852,20 +919,18 @@ const SseAccumulator = struct {
     done: bool = false,
     refused: bool = false,
 
-    fn feedLine(self: *SseAccumulator, arena: std.mem.Allocator, raw_line: []const u8, sink: ?StreamSink) !bool {
-        const line = std.mem.trimEnd(u8, raw_line, "\r\n");
-        if (line.len == 0 or line[0] == ':') return false;
-        if (!std.mem.startsWith(u8, line, "data:")) return false;
-        var payload = line["data:".len..];
-        if (payload.len > 0 and payload[0] == ' ') payload = payload[1..];
-        payload = std.mem.trim(u8, payload, " \t");
+    fn feedData(self: *SseAccumulator, arena: std.mem.Allocator, data: []const u8, sink: ?StreamSink) !bool {
+        const payload = std.mem.trim(u8, data, " \t");
         if (payload.len == 0) return false;
         if (std.mem.eql(u8, payload, "[DONE]")) {
             self.done = true;
             return true;
         }
 
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch return error.MalformedResponse;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch |err| switch (err) {
+            error.UnexpectedEndOfInput => return err,
+            else => return error.MalformedResponse,
+        };
         if (parsed == .null) return false; // JSON null keepalive from some gateways.
         if (parsed != .object) return error.MalformedResponse;
         if (parsed.object.get("error")) |e| if (e != .null) return error.IncompleteStream;
@@ -1006,41 +1071,60 @@ const SseAccumulator = struct {
     }
 };
 
+const max_sse_event = 8 * 1024 * 1024;
+
+fn readSseLine(reader: *std.Io.Reader, spill: *std.Io.Writer.Allocating) !?[]const u8 {
+    const line = reader.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => blk: {
+            // Allow "data: " and CR, plus one byte to detect an oversized line.
+            spill.clearRetainingCapacity();
+            _ = reader.streamDelimiterLimit(&spill.writer, '\n', .limited(max_sse_event + 8)) catch |e| switch (e) {
+                error.StreamTooLong => return error.SseEventTooLarge,
+                else => return e,
+            };
+            if (reader.bufferedLen() != 0) reader.toss(1);
+            break :blk spill.written();
+        },
+        else => return err,
+    };
+    return std.mem.trimEnd(u8, line orelse return null, "\r");
+}
+
 fn readSseStream(arena: std.mem.Allocator, reader: *std.Io.Reader, sink: ?StreamSink, history: []const Message) !Completion {
     var acc: SseAccumulator = .{};
-    var line_buf: std.ArrayList(u8) = .empty;
-    while (true) {
-        line_buf.clearRetainingCapacity();
-        const line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => {
-                const rem = reader.take(reader.bufferedLen()) catch "";
-                if (rem.len > 0) {
-                    _ = try acc.feedLine(arena, rem, sink);
-                }
-                break;
-            },
-            error.StreamTooLong => {
-                // Assemble very long SSE line chunk-by-chunk.
-                while (true) {
-                    const chunk = reader.take(reader.bufferedLen()) catch "";
-                    if (chunk.len > 0) try line_buf.appendSlice(arena, chunk);
-                    if (reader.takeDelimiterInclusive('\n')) |tail| {
-                        try line_buf.appendSlice(arena, tail);
-                        break;
-                    } else |e2| switch (e2) {
-                        error.StreamTooLong => continue,
-                        error.EndOfStream => break,
-                        else => return e2,
-                    }
-                }
-                if (try acc.feedLine(arena, line_buf.items, sink)) break;
+    var spill = std.Io.Writer.Allocating.init(arena);
+    var event: std.ArrayList(u8) = .empty;
+    var scanner = std.json.Scanner.initStreaming(arena);
+    defer scanner.deinit();
+    while (try readSseLine(reader, &spill)) |line| {
+        const n = event.items.len;
+        if (line.len == 0 and n != 0) return error.MalformedResponse;
+        if (!std.mem.startsWith(u8, line, "data:")) continue;
+        const value = line["data:".len..];
+        const data = if (value.len > 0 and value[0] == ' ') value[1..] else value;
+        if (n + @intFromBool(n != 0) + data.len > max_sse_event) return error.SseEventTooLarge;
+        // Accept adjacent complete JSON frames even without blank lines.
+        if (n == 0) {
+            if (acc.feedData(arena, data, sink)) |done| {
+                if (done) break;
                 continue;
-            },
-            else => return err,
+            } else |err| if (err != error.UnexpectedEndOfInput) return err;
+        } else try event.append(arena, '\n');
+        try event.appendSlice(arena, data);
+
+        // Only scan newly appended data. Re-parsing the entire partial event
+        // for every data line would be quadratic for pretty-printed JSON.
+        scanner.feedInput(event.items[n..]);
+        scanner.skipUntilStackHeight(0) catch |err| switch (err) {
+            error.BufferUnderrun => continue,
+            else => return error.MalformedResponse,
         };
-        if (try acc.feedLine(arena, line, sink)) break;
+        scanner.deinit();
+        scanner = std.json.Scanner.initStreaming(arena);
+        _ = try acc.feedData(arena, event.items, sink);
+        event.clearRetainingCapacity();
     }
-    if (!acc.got_any_chunk) return error.MalformedResponse;
+    if (event.items.len != 0 or !acc.got_any_chunk) return error.MalformedResponse;
     return acc.finish(arena, history);
 }
 
@@ -1136,6 +1220,19 @@ fn jsonF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
     };
 }
 
+fn cachedInput(obj: std.json.ObjectMap) ?u64 {
+    const prompt = obj.get("prompt_tokens") orelse obj.get("input_tokens") orelse return null;
+    if (prompt != .integer or prompt.integer < 0) return null;
+    var count = obj.get("prompt_cache_hit_tokens");
+    if (obj.get("prompt_tokens_details")) |details| {
+        if (details != .object) return null;
+        if (details.object.get("cached_tokens")) |nested| count = nested;
+    }
+    const n = count orelse return null;
+    if (n != .integer or n.integer < 0 or n.integer > prompt.integer) return null;
+    return @intCast(n.integer);
+}
+
 fn parseUsageValue(val: std.json.Value) Usage {
     if (val != .object) return .{};
     const obj = val.object;
@@ -1147,10 +1244,7 @@ fn parseUsageValue(val: std.json.Value) Usage {
     const tt = @max(reported, pt +| ct);
     if (tt == 0) return .{};
 
-    var cached: u64 = 0;
-    if (obj.get("prompt_tokens_details")) |pd| {
-        if (pd == .object) cached = jsonU64(pd.object, "cached_tokens") orelse 0;
-    }
+    const cached = cachedInput(obj);
     var reasoning: u64 = 0;
     if (obj.get("completion_tokens_details")) |cd| {
         if (cd == .object) reasoning = jsonU64(cd.object, "reasoning_tokens") orelse 0;
@@ -1162,7 +1256,8 @@ fn parseUsageValue(val: std.json.Value) Usage {
         .completion_tokens = ct,
         .total_tokens = tt,
         .partial = (input == null or output == null) and reported < tt,
-        .cached_tokens = cached,
+        .cached_tokens = cached orelse 0,
+        .cached_known = cached != null,
         .reasoning_tokens = reasoning,
         .tokens_per_sec = tps,
         .requests = 1,
@@ -1304,6 +1399,57 @@ test "synthetic IDs avoid request history and later supplied IDs in both formats
         \\{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"dup","function":{"name":"x"}},{"id":"dup","function":{"name":"y"}}]}}]}
     ;
     try std.testing.expectError(error.AmbiguousToolCall, parseNonStreaming(arena, duplicate));
+}
+
+test "SSE joins data lines across comments and keeps consecutive frames at EOF" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const sse = ": ping\r\ndata: null\r\n\r\n" ++
+        "event: message\r\ndata: {\"id\":\"abc\",\"choices\":[\r\n: alive\r\n" ++
+        "data:{\"delta\":{\"content\":\"a}\\\"\"},\r\ndata: \"finish_reason\":\r\ndata: null}]}\r\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n" ++
+        "data: {\"choices\": [\ndata: {\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: {\"choices\":[],\"usage\":\ndata: {\"prompt_tokens\":5,\"completion_tokens\":7}}";
+    var source = std.Io.Reader.fixed(sse);
+    var buf: [11]u8 = undefined;
+    var chunks = source.limited(.limited(sse.len), &buf);
+    const reply = try readSseStream(state.allocator(), &chunks.interface, null, &.{});
+    try std.testing.expectEqualStrings("abc", reply.id);
+    try std.testing.expectEqualStrings("a}\"b", reply.content);
+    try std.testing.expectEqualStrings("stop", reply.finish_reason);
+    try std.testing.expectEqual(@as(u64, 12), reply.usage.total_tokens);
+}
+
+test "SSE rejects unfinished events, JSON broken inside a token and invalid multiline choices" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const final = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+    try std.testing.expectError(error.MalformedResponse, parseSsePayload(arena, final ++ "data: {\"x\":\n", null));
+    try std.testing.expectError(error.MalformedResponse, parseSsePayload(arena, final ++ "data: {\r\n\r\ndata: }\r\n", null));
+    try std.testing.expectError(error.MalformedResponse, parseSsePayload(arena, "data: {\"id\":\"a\ndata: b\"}\ndata: [DONE]", null));
+    try std.testing.expectError(error.IncompleteStream, parseSsePayload(arena, final ++ "data: {\"error\":\ndata: {}}", null));
+    try std.testing.expectError(error.AmbiguousChoice, parseSsePayload(arena, "data: {\"choices\":[{},\ndata: {}]}\n\n", null));
+}
+
+test "SSE bounds both single lines and joined events" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const buf = try arena.alloc(u8, max_sse_event + 64);
+    for ([_]bool{ false, true }) |split| {
+        var writer = std.Io.Writer.fixed(buf);
+        try writer.writeAll("data: {");
+        if (split) try writer.writeAll("\ndata: ");
+        // Count both braces and the newline inserted between data fields.
+        try writer.splatByteAll(' ', max_sse_event - 2 - @as(usize, @intFromBool(split)));
+        const end = writer.end;
+        try writer.writeAll("}\r\n\r\ndata: [DONE]");
+        _ = try parseSsePayload(arena, writer.buffered(), null);
+        writer.end = end;
+        try writer.writeAll(" }\r\n\r\ndata: [DONE]");
+        try std.testing.expectError(error.SseEventTooLarge, parseSsePayload(arena, writer.buffered(), null));
+    }
 }
 
 test "null events never complete a stream or swallow backend errors" {
@@ -1470,4 +1616,30 @@ test "JSON completion must be final, unambiguous and free of errors" {
     try std.testing.expectError(error.IncompleteReply, parseNonStreaming(arena, "{\"choices\":[{\"message\":{},\"finish_reason\":\"tool_calls\"}]}"));
     const complete = try parseNonStreaming(arena, "{\"error\":null,\"choices\":[" ++ valid ++ "]}");
     try std.testing.expectEqualStrings("ok", complete.content);
+}
+
+test "usage: cache aliases require valid counts and complete coverage" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const samples = [_]struct { json: []const u8, hits: ?u64 }{
+        .{ .json = "{\"input_tokens\":9,\"prompt_cache_hit_tokens\":8}", .hits = 8 },
+        .{ .json = "{\"prompt_tokens\":9,\"prompt_cache_hit_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":0}}", .hits = 0 },
+        .{ .json = "{\"prompt_tokens\":9,\"prompt_cache_hit_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":10}}", .hits = null },
+        .{ .json = "{\"prompt_tokens\":9.1,\"prompt_cache_hit_tokens\":0}", .hits = null },
+        .{ .json = "{\"total_tokens\":7,\"prompt_cache_hit_tokens\":0}", .hits = null },
+    };
+    var usage = Usage{};
+    for (samples) |sample| {
+        const turn = parseUsageValue(try std.json.parseFromSliceLeaky(std.json.Value, arena, sample.json, .{}));
+        try std.testing.expectEqual(sample.hits != null, turn.cached_known);
+        try std.testing.expectEqual(sample.hits orelse 0, turn.cached_tokens);
+        usage.add(turn);
+    }
+    try std.testing.expect(!usage.cached_known);
+    var missing = Usage{};
+    missing.add(.{});
+    missing.add(.{ .has_usage = true, .total_tokens = 7, .cached_known = true });
+    try std.testing.expectEqual(2, missing.requests);
+    try std.testing.expect(missing.partial and !missing.cached_known);
 }
