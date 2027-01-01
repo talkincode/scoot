@@ -104,6 +104,9 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
 
     state.agent_template = agent.Agent.initClient(&state.client);
     state.agent_template.max_turns = cfg.agent.max_turns;
+    state.agent_template.sessions_dir = if (cfg.tools.cache_outputs) cfg.dirs.sessions_dir else null;
+    state.agent_template.budget_feedback = cfg.agent.budget_feedback;
+    state.agent_template.mcp_inline_limit = cfg.mcp.inline_limit;
     state.agent_template.tool_timeout_ms = cfg.tools.timeout_ms;
     state.agent_template.policy_mode = policy.Mode.fromString(cfg.tools.policy);
     state.agent_template.ca_file = cfg.backend.ca_file;

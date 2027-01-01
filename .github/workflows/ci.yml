@@ -57,6 +57,7 @@ jobs:
       - name: CLI smoke
         run: |
           python3 eval/session_smoke.py
+          python3 eval/agent_smoke.py
           zig build run -- --version
 
       - name: Android ARM64 PIE and bionic signal ABI
@@ -101,16 +102,18 @@ jobs:
           echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-${ZIG_VERSION}/zig" version
 
-      - name: Cross-compile ReleaseSmall and verify <=1 MiB budget
+      - name: Check ReleaseSmall size and static linkage
         run: |
           set -euo pipefail
           zig build -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }}
           sz=$(stat -c%s zig-out/bin/scoot)
           echo "${{ matrix.asset }} size: ${sz} bytes"
-          if [ "$sz" -gt 1048576 ]; then
-            echo "::error::${{ matrix.asset }} binary exceeds 1 MiB budget (${sz} bytes)"
-            exit 1
-          fi
+          limit=1048576
           if [ "${{ matrix.check_static }}" = "true" ]; then
+            limit=1000000
             file zig-out/bin/scoot | grep -q "statically linked"
+          fi
+          if [ "$sz" -gt "$limit" ]; then
+            echo "::error::${{ matrix.asset }} binary exceeds ${limit} bytes (${sz} bytes)"
+            exit 1
           fi

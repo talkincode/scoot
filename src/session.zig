@@ -2,6 +2,7 @@
 //! support, JSONL persistence, and `--resume` reload.
 const std = @import("std");
 const llm = @import("llm.zig");
+const compressor = @import("compressor.zig");
 const jsonio = @import("jsonio.zig");
 
 pub const max_session_jsonl_bytes: usize = 10 * 1024 * 1024;
@@ -24,6 +25,7 @@ pub const Session = struct {
     messages: std.ArrayList(llm.Message) = .empty,
     archive: std.ArrayList(llm.Message) = .empty,
     active_only: std.ArrayList([]const u8) = .empty,
+    context: compressor.Context = .{},
 
     pub fn init(id: []const u8) Session {
         return .{ .id = id };
@@ -92,6 +94,8 @@ pub const Session = struct {
         try self.messages.append(gpa, m);
         errdefer _ = self.messages.pop();
         try self.archive.append(gpa, m);
+        errdefer _ = self.archive.pop();
+        try compressor.afterAppend(gpa, self);
     }
 
     pub fn items(self: *const Session) []const llm.Message {
@@ -121,6 +125,7 @@ pub const Session = struct {
         self.messages.clearRetainingCapacity();
         self.archive.clearRetainingCapacity();
         self.active_only.clearRetainingCapacity();
+        self.context = .{};
     }
 
     pub fn deinit(self: *Session, gpa: std.mem.Allocator) void {
@@ -214,7 +219,7 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]S
         try summaries.append(arena, summary);
     }
 
-    std.mem.sort(Summary, summaries.items, {}, summaryRecentFirst);
+    std.sort.heap(Summary, summaries.items, {}, summaryRecentFirst);
     return summaries.items;
 }
 

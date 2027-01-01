@@ -14,6 +14,7 @@ const policy = @import("policy.zig");
 const pathsafe = @import("paths.zig");
 const jsonio = @import("jsonio.zig");
 const obs = @import("obs.zig");
+const output_log = @import("output_log.zig");
 const secret = @import("secret.zig");
 const vault_mod = @import("vault.zig");
 
@@ -42,6 +43,12 @@ pub const BuiltinTool = enum {
     http_request,
     skill,
     recall,
+    context_status,
+    context_pin,
+    context_compact,
+    mcp_search,
+    mcp_describe,
+    mcp_call,
 };
 
 pub const Event = union(enum) {
@@ -97,7 +104,11 @@ const GlobArgs = struct { pattern: []const u8, root: []const u8 = "." };
 const OutlineArgs = struct { path: []const u8 };
 const HttpArgs = struct { method: []const u8 = "GET", url: []const u8, body: ?[]const u8 = null, headers: ?std.json.Value = null };
 const SkillArgs = struct { name: []const u8, path: []const u8 = "SKILL.md" };
-const RecallArgs = struct { query: ?[]const u8 = null, seq: ?usize = null, context: ?usize = null, limit: ?usize = null };
+const RecallArgs = output_log.RecallArgs;
+const McpArgs = struct { name: []const u8, arguments: ?std.json.Value = null };
+const McpSearchArgs = struct { query: []const u8 = "", offset: usize = 0 };
+const CompactArgs = struct { summary: []const u8 };
+const PinArgs = struct { seq: usize };
 
 fn parseToolArgs(comptime T: type, arena: std.mem.Allocator, input: []const u8) !T {
     return std.json.parseFromSliceLeaky(T, arena, input, .{
@@ -148,8 +159,41 @@ const builtin_tool_defs = [_]llm.ToolDef{
     },
     .{
         .name = "recall",
-        .description = "Recall earlier verbatim messages from the current session transcript.",
-        .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}",
+        .description = "Find transcript text by query or 1-based seq. For a saved tool output_id use query with context, or 1-based line offset and limit.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"output_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}}}",
+    },
+    .{
+        .name = "context_status",
+        .description = "Check turn, context and token budgets, elapsed time and archive size.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "context_pin",
+        .description = "Keep a recall seq through compaction (whole tool groups, max 4 pins/4096 bytes). 0 clears pins.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"}},\"required\":[\"seq\"]}",
+    },
+    .{
+        .name = "context_compact",
+        .description = "Replace older active context with a summary (1-2048 bytes) after this batch. Keep goals, constraints and evidence IDs. Archive stays available.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"]}",
+    },
+};
+
+const catalog_defs = [_]llm.ToolDef{
+    .{
+        .name = "mcp_search",
+        .description = "Find MCP tools by server, name or description. Omit query to browse. Offset starts at 0.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}}}",
+    },
+    .{
+        .name = "mcp_describe",
+        .description = "Load one qualified tool from mcp_search for the next turn, or show its input schema.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+    },
+    .{
+        .name = "mcp_call",
+        .description = "Invoke a qualified MCP name with the arguments object from mcp_describe.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}",
     },
 };
 
@@ -159,11 +203,67 @@ const skill_tool_def = llm.ToolDef{
     .parameters_json = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"Relative file inside skill dir (default SKILL.md)\"}},\"required\":[\"name\"]}",
 };
 
+const continuation_prompt = "Continue the cut-off answer exactly where it stopped. Return only the remaining text. Do not repeat prior text or call tools.";
+
+/// Per-request state. Status footers and continuation prompts never enter the
+/// transcript, so recall, resume, and the pairing of tool calls stay exact.
+const Progress = struct {
+    started: std.Io.Clock.Timestamp,
+    turn: u32 = 0,
+    history_limit: usize = 0,
+    schema_bytes: usize = 0,
+    schema_tokens: usize = 0,
+    // Borrows from the persistent MCP catalog, never the request arena.
+    selected: ?llm.ToolDef = null,
+
+    fn line(self: Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session) ![]const u8 {
+        const elapsed = self.started.untilNow(ag.io).raw.toMilliseconds();
+        const used = compressor.historyBytes(sess.items());
+        var text: std.Io.Writer.Allocating = .init(arena);
+        const w = &text.writer;
+        try w.print("[scoot] turn={d}/{d} history={d}", .{ self.turn, ag.max_turns, used });
+        if (self.history_limit != 0) try w.print("/{d}", .{self.history_limit});
+        try w.print("B tools~{d}B", .{self.schema_bytes});
+        if (ag.context_window) |cw| try w.print(" context~{d}/{d}tok", .{ (used + 2) / 3 + self.schema_tokens, cw });
+        if (ag.usage.has_usage) try w.print(" last_input={d} total={d} cached={d}", .{ ag.last_turn_prompt_tokens, ag.usage.total_tokens, ag.usage.cached_tokens });
+        try w.print(" elapsed={d}ms archive={d}", .{ elapsed, sess.archiveItems().len });
+        return text.written();
+    }
+
+    fn showFooter(ag: *const Agent, sess: *const session.Session) bool {
+        if (!ag.budget_feedback) return false;
+        const last = sess.last() orelse return false;
+        if (last.role != .tool) return false;
+        const calls = sess.archiveItems()[sess.context.group].tool_calls;
+        return calls.len == 0 or !std.mem.eql(u8, calls[calls.len - 1].name, "context_status");
+    }
+
+    fn messages(self: Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session, partial: []const u8) ![]const llm.Message {
+        const history = sess.items();
+        if (partial.len > 0) {
+            const request = try arena.alloc(llm.Message, history.len + 2);
+            @memcpy(request[0..history.len], history);
+            request[history.len] = .{ .role = .assistant, .content = partial };
+            request[history.len + 1] = .{ .role = .user, .content = continuation_prompt };
+            return request;
+        }
+        if (!showFooter(ag, sess)) return history;
+        const request = try arena.dupe(llm.Message, history);
+        const last = &request[request.len - 1];
+        const footer = try self.line(arena, ag, sess);
+        last.content = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ last.content, footer });
+        return request;
+    }
+};
+
 pub const Agent = struct {
     io: std.Io,
     complete_ctx: *anyopaque,
     complete_fn: CompleteFn,
     max_turns: u32 = 32,
+    sessions_dir: ?[]const u8 = null,
+    budget_feedback: bool = true,
+    mcp_inline_limit: usize = 8,
     context_budget_bytes: usize = default_context_budget_bytes,
     /// Optional active model context window (tokens) for token-aware compaction.
     context_window: ?u32 = null,
@@ -220,45 +320,66 @@ pub const Agent = struct {
         return error.GuardOnlyAgent;
     }
 
+    fn prepareContext(self: *Agent, backing: std.mem.Allocator, sess: *session.Session, progress: *Progress, tool_defs: []const llm.ToolDef, partial_len: usize) !void {
+        progress.schema_bytes = 0;
+        progress.schema_tokens = 0;
+        for (tool_defs) |d| {
+            // Approximate the JSON function wrapper plus its three variable fields.
+            progress.schema_bytes += d.name.len + d.description.len + d.parameters_json.len + 84;
+            progress.schema_tokens += obs.estimateTokens(d.name) + obs.estimateTokens(d.description) + obs.estimateTokens(d.parameters_json) + 21;
+        }
+        // Explicit byte budgets historically cover message history. Also
+        // account for tool definitions when deriving space from a model window.
+        progress.history_limit = self.effectiveContextBudgetBytes();
+        var over_tokens = false;
+        if (self.context_window) |cw| {
+            const avail: usize = cw - @min(self.max_output_tokens orelse 4096, cw / 4);
+            const available_bytes = (avail -| progress.schema_tokens) * 3;
+            if (available_bytes == 0) return error.ContextBudgetExceeded;
+            progress.history_limit = @min(progress.history_limit, available_bytes);
+            over_tokens = self.last_turn_prompt_tokens > (avail * 85) / 100;
+        }
+        if (progress.history_limit != 0) {
+            const extra = if (partial_len > 0) partial_len + continuation_prompt.len else if (Progress.showFooter(self, sess)) @as(usize, 256) else 0;
+            if (extra >= progress.history_limit) return error.ContextBudgetExceeded;
+            const limit = progress.history_limit - extra;
+            const used = compressor.historyBytes(sess.items());
+            if (used > limit or over_tokens) {
+                const target = if (used <= limit) (used * 65) / 100 else limit;
+                if (try self.compactor.compact(backing, sess, .{
+                    .keep_recent = 10,
+                    .target_budget_bytes = target,
+                    .io = self.io,
+                })) {
+                    self.last_turn_prompt_tokens = 0;
+                    self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
+                }
+                if (compressor.historyBytes(sess.items()) > limit) return error.ContextBudgetExceeded;
+            }
+        }
+    }
+
     /// Runs the native tool-calling loop until the assistant produces a final
     /// response (with no tool calls) or `max_turns` is reached.
     pub fn run(self: *Agent, backing: std.mem.Allocator, sess: *session.Session) ![]const u8 {
+        var progress: Progress = .{ .started = .now(self.io, .awake) };
+        var partial: std.ArrayList(u8) = .empty;
+        defer partial.deinit(backing);
+        var retries: u32 = 0;
         var turn: u32 = 0;
         while (turn < self.max_turns) : (turn += 1) {
             var arena_state = std.heap.ArenaAllocator.init(backing);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            const effective_budget = self.effectiveContextBudgetBytes();
-            const token_trigger: ?u64 = if (self.context_window) |cw| blk: {
-                const reserve: u32 = @min(self.max_output_tokens orelse 4096, cw / 4);
-                const avail: u64 = if (cw > reserve) cw - reserve else cw / 2;
-                break :blk (avail * 85) / 100;
-            } else null;
-            if (effective_budget != 0) {
-                var used = historyBytes(sess.items());
-                const over_tokens = if (token_trigger) |tt| self.last_turn_prompt_tokens > tt else false;
-                if (used > effective_budget or over_tokens) {
-                    const target = if (over_tokens) @min(effective_budget, (used * 65) / 100) else effective_budget;
-                    const compacted = self.compactor.compact(backing, sess, .{
-                        .keep_recent = 10,
-                        .target_budget_bytes = @max(target, 4096),
-                        .io = self.io,
-                    }) catch false;
-                    if (compacted) {
-                        used = historyBytes(sess.items());
-                        self.last_turn_prompt_tokens = 0;
-                        self.emitEvent(.{ .compacted = .{ .turn = turn + 1, .used_bytes = used } });
-                    }
-                    if (used > effective_budget) return error.ContextBudgetExceeded;
-                }
-            }
-
-            const tool_defs = try self.collectToolDefs(arena);
-            self.emitEvent(.{ .thinking = .{ .turn = turn + 1 } });
+            progress.turn = turn + 1;
+            const tool_defs: []const llm.ToolDef = if (partial.items.len > 0) &.{} else try self.collectToolDefs(arena, progress.selected);
+            try self.prepareContext(backing, sess, &progress, tool_defs, partial.items.len);
+            const request = try progress.messages(arena, self, sess, partial.items);
+            if (partial.items.len == 0) self.emitEvent(.{ .thinking = .{ .turn = turn + 1 } });
 
             var stream_bridge = StreamBridge{ .agent = self };
-            const completion = try self.complete_fn(self.complete_ctx, arena, sess.items(), .{
+            const completion = try self.complete_fn(self.complete_ctx, arena, request, .{
                 .tools = tool_defs,
                 .stream = self.stream,
                 .sink = if (self.events != null) .{
@@ -291,18 +412,44 @@ pub const Agent = struct {
                 if (self.audit) |lg| lg.log(.thought, self.redacted(arena, completion.reasoning)) catch {};
             }
 
-            // No tool calls -> final answer!
-            if (completion.tool_calls.len == 0) {
-                try sess.append(backing, .assistant, completion.content);
-                if (self.audit) |lg| lg.log(.final, self.redacted(arena, completion.content)) catch {};
-                self.emitEvent(.{ .final = .{ .turn = turn + 1, .reply = completion.content } });
-                return try backing.dupe(u8, completion.content);
+            const finish = completion.finish_reason;
+            const cut = std.mem.eql(u8, finish, "length") or std.mem.eql(u8, finish, "max_tokens");
+            if (std.mem.eql(u8, finish, "content_filter") or std.mem.eql(u8, finish, "refusal")) return error.ResponseRefused;
+            const no_calls = completion.tool_calls.len == 0;
+            if (!cut and finish.len != 0 and !std.mem.eql(u8, finish, "stop") and !std.mem.eql(u8, finish, "end_turn") and
+                !(std.mem.eql(u8, finish, "tool_calls") and !no_calls)) return error.IncompleteReply;
+            // A truncated batch may contain some syntactically valid calls.
+            // Never run any of them, or replay tools to finish prose.
+            if (!no_calls and (cut or partial.items.len > 0)) return error.IncompleteReply;
+            if (no_calls) {
+                const blank = std.mem.trim(u8, completion.content, " \t\r\n").len == 0;
+                if (cut or blank) {
+                    if (retries == 2 or progress.turn == self.max_turns)
+                        return if (cut or partial.items.len > 0) error.IncompleteReply else error.EmptyReply;
+                    retries += 1;
+                    if (cut and !blank) try partial.appendSlice(backing, completion.content);
+                    continue;
+                }
+                const answer = if (partial.items.len == 0) completion.content else try std.mem.concat(arena, u8, &.{ partial.items, completion.content });
+                try sess.append(backing, .assistant, answer);
+                if (self.audit) |lg| lg.log(.final, self.redacted(arena, answer)) catch {};
+                self.emitEvent(.{ .final = .{ .turn = turn + 1, .reply = answer } });
+                return try backing.dupe(u8, answer);
             }
 
+            // A gateway may end a broken arguments stream with a normal stop.
+            // Validate the whole batch before even the first side effect.
+            for (completion.tool_calls) |tc| {
+                const args = std.mem.trimStart(u8, tc.arguments, " \t\r\n");
+                if (args.len == 0 or args[0] != '{' or !try std.json.validate(arena, args)) return error.IncompleteReply;
+            }
+            retries = 0;
+            progress.selected = null;
             // Record assistant message with its requested tool_calls.
             try sess.appendAssistantToolCalls(backing, completion.content, completion.tool_calls);
 
             // Execute each tool call and feed back matching role="tool" messages.
+            const old_summary = sess.context.summary;
             for (completion.tool_calls) |tc| {
                 if (self.audit) |lg| {
                     const line = std.fmt.allocPrint(arena, "{s} {s}", .{ tc.name, tc.arguments }) catch tc.name;
@@ -329,7 +476,13 @@ pub const Agent = struct {
                 // Interactive confirmation in `.confirm` mode for mutating/external actions.
                 if (self.policy_mode == .confirm and !self.session_auto_approve and self.needsConfirmation(tc.name, tc.arguments)) {
                     if (self.confirm) |hook| {
-                        switch (hook.ask(tc.name, tc.arguments)) {
+                        // Show the actual server/tool even when long arguments
+                        // precede its name in the catalog wrapper.
+                        const operation = if (std.mem.eql(u8, tc.name, "mcp_call"))
+                            (try parseToolArgs(McpArgs, arena, tc.arguments)).name
+                        else
+                            tc.name;
+                        switch (hook.ask(operation, tc.arguments)) {
                             .allow_once => {},
                             .allow_session => self.session_auto_approve = true,
                             .deny => {
@@ -343,7 +496,7 @@ pub const Agent = struct {
                     }
                 }
 
-                const output = self.execTool(arena, sess, tc.name, tc.arguments) catch |err|
+                const output = self.execTool(arena, sess, tc.name, tc.arguments, &progress) catch |err|
                     try toolErrorText(arena, err);
                 if (self.audit) |lg| lg.log(.observation, self.redacted(arena, output)) catch {};
                 self.emitEvent(.{ .tool_result = .{
@@ -354,11 +507,15 @@ pub const Agent = struct {
                 } });
                 try sess.appendToolResult(backing, tc.id, output);
             }
+            if (sess.context.summary != old_summary) {
+                self.last_turn_prompt_tokens = 0;
+                self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
+            }
         }
         return error.MaxTurnsExceeded;
     }
 
-    fn collectToolDefs(self: *const Agent, arena: std.mem.Allocator) ![]const llm.ToolDef {
+    fn collectToolDefs(self: *const Agent, arena: std.mem.Allocator, selected: ?llm.ToolDef) ![]const llm.ToolDef {
         var list: std.ArrayList(llm.ToolDef) = .empty;
         for (builtin_tool_defs) |d| {
             // In readonly mode, hide write/shell tools so the model doesn't waste turns trying them.
@@ -375,7 +532,10 @@ pub const Agent = struct {
         }
         if (self.mcp) |mgr| {
             if (self.policy_mode != .readonly) {
-                try mgr.appendToolDefs(arena, &list);
+                if (mgr.tools.items.len > self.mcp_inline_limit) {
+                    try list.appendSlice(arena, &catalog_defs);
+                    if (selected) |d| try list.append(arena, d);
+                } else try mgr.appendToolDefs(arena, &list);
             }
         }
         return list.items;
@@ -388,8 +548,8 @@ pub const Agent = struct {
             return std.mem.startsWith(u8, name, "mcp__");
         };
         return switch (bt) {
-            .file_read, .grep, .glob, .outline, .skill, .recall => false,
-            .bash, .file_write, .file_edit => true,
+            .file_read, .grep, .glob, .outline, .skill, .recall, .context_status, .context_pin, .context_compact, .mcp_search, .mcp_describe => false,
+            .bash, .file_write, .file_edit, .mcp_call => true,
             .http_request => std.mem.indexOf(u8, raw_args, "\"POST\"") != null or
                 std.mem.indexOf(u8, raw_args, "\"PUT\"") != null or
                 std.mem.indexOf(u8, raw_args, "\"DELETE\"") != null or
@@ -416,7 +576,21 @@ pub const Agent = struct {
             .file_read, .grep, .glob, .outline => self.guardLocalRead(arena, bt, input),
             .file_write, .file_edit => self.guardWrite(arena, bt, input),
             .http_request => self.guardHttp(arena, input),
-            .skill, .recall => .allow,
+            .skill, .recall, .context_status, .context_pin, .context_compact => .allow,
+            .mcp_search, .mcp_describe, .mcp_call => blk: {
+                if (self.policy_mode == .readonly) break :blk .{ .deny = "MCP disabled in readonly mode" };
+                const mgr = self.mcp orelse break :blk .{ .deny = "no MCP manager connected" };
+                if (mgr.tools.items.len <= self.mcp_inline_limit) break :blk .{ .deny = "use native MCP tools" };
+                if (bt != .mcp_search) {
+                    const args = parseToolArgs(McpArgs, arena, input) catch break :blk .{ .deny = "invalid MCP arguments" };
+                    if (mgr.findToolByQualifiedName(args.name) == null) break :blk .{ .deny = "unknown MCP tool" };
+                    if (bt == .mcp_call) {
+                        if (args.arguments == null or args.arguments.? != .object) break :blk .{ .deny = "expected arguments object" };
+                        break :blk policy.evaluateTool(.net_write, self.policy_mode);
+                    }
+                }
+                break :blk .allow;
+            },
         };
     }
 
@@ -472,10 +646,18 @@ pub const Agent = struct {
         return policy.evaluateHttpUrl(args.url, self.policy_mode, self.block_internal_http);
     }
 
-    fn execTool(self: *Agent, arena: std.mem.Allocator, sess: *const session.Session, name: []const u8, input: []const u8) ![]const u8 {
+    fn execTool(self: *Agent, arena: std.mem.Allocator, sess: *const session.Session, name: []const u8, input: []const u8, progress: *Progress) ![]const u8 {
+        const log: output_log.Log = .{
+            .io = self.io,
+            .sessions_dir = self.sessions_dir,
+            .session_id = sess.id,
+            .secrets = self.redact_secret_values,
+            .env = self.env,
+            .recall_budget = progress.history_limit / 3,
+        };
         if (std.mem.startsWith(u8, name, "mcp__")) {
             const mgr = self.mcp orelse return error.McpNotConnected;
-            return try mgr.callQualified(arena, name, input);
+            return log.previewText(arena, try mgr.callQualified(arena, name, input), 4000);
         }
         const bt = std.meta.stringToEnum(BuiltinTool, name) orelse return error.UnknownAction;
         return switch (bt) {
@@ -486,11 +668,11 @@ pub const Agent = struct {
                     .timeout_ms = self.tool_timeout_ms,
                     .environ_map = environ_map,
                 });
-                break :blk try formatBashResult(arena, res);
+                break :blk try log.format(arena, res);
             },
             .file_read => blk: {
                 const args = try parseToolArgs(FileReadArgs, arena, input);
-                break :blk try formatFileRead(arena, self.io, args);
+                break :blk try log.previewText(arena, try formatFileRead(arena, self.io, args), 3000);
             },
             .file_write => blk: {
                 const args = try parseToolArgs(FileWriteArgs, arena, input);
@@ -504,16 +686,16 @@ pub const Agent = struct {
             },
             .grep => blk: {
                 const args = try parseToolArgs(GrepArgs, arena, input);
-                break :blk try formatGrep(arena, self.io, args);
+                break :blk try log.previewText(arena, try formatGrep(arena, self.io, args), 2500);
             },
             .glob => blk: {
                 const args = try parseToolArgs(GlobArgs, arena, input);
                 const paths = try tools.search.glob(arena, self.io, args.pattern, args.root, tools.search.default_max_results);
-                break :blk try formatGlob(arena, args.pattern, paths);
+                break :blk try log.previewText(arena, try formatGlob(arena, args.pattern, paths), 2000);
             },
             .outline => blk: {
                 const args = try parseToolArgs(OutlineArgs, arena, input);
-                break :blk try formatOutline(arena, self.io, args);
+                break :blk try log.previewText(arena, try formatOutline(arena, self.io, args), 2000);
             },
             .http_request => blk: {
                 const args = try parseToolArgs(HttpArgs, arena, input);
@@ -543,15 +725,40 @@ pub const Agent = struct {
                     .extra_headers = hdrs.items,
                 });
                 const formatted = try formatHttp(arena, args.url, resp);
-                break :blk self.redacted(arena, formatted);
+                break :blk try log.previewText(arena, formatted, 2500);
             },
             .skill => blk: {
                 const args = try parseToolArgs(SkillArgs, arena, input);
-                break :blk try self.readSkill(arena, args.name, args.path);
+                break :blk try log.previewText(arena, try self.readSkill(arena, args.name, args.path), 8000);
             },
             .recall => blk: {
                 const args = try parseToolArgs(RecallArgs, arena, input);
+                if (args.output_id != null) break :blk try log.recall(arena, args);
                 break :blk try formatRecall(arena, sess, args);
+            },
+            .context_status => progress.line(arena, self, sess),
+            .context_pin => compressor.pin(arena, sess, (try parseToolArgs(PinArgs, arena, input)).seq),
+            .context_compact => compressor.summarize(arena, sess, (try parseToolArgs(CompactArgs, arena, input)).summary),
+            .mcp_search => blk: {
+                const args = try parseToolArgs(McpSearchArgs, arena, input);
+                break :blk try log.previewText(arena, try self.mcp.?.search(arena, args.query, args.offset), 1500);
+            },
+            .mcp_describe, .mcp_call => blk: {
+                const args = try parseToolArgs(McpArgs, arena, input);
+                const mgr = self.mcp orelse return error.McpNotConnected;
+                if (bt == .mcp_call) break :blk try log.previewText(arena, try mgr.callValue(arena, args.name, args.arguments), 4000);
+                const t = mgr.findToolByQualifiedName(args.name) orelse return error.McpToolNotFound;
+                // Expose one native schema for a single round. Large schemas or
+                // extra selections use the bounded preview and mcp_call instead.
+                const cost = t.qualified_name.len + t.description.len + t.input_schema_json.len + 84;
+                if (mgr.tools.items.len > self.mcp_inline_limit and progress.selected == null and cost <= 4096 and
+                    (progress.history_limit == 0 or compressor.historyBytes(sess.items()) + cost + 512 < progress.history_limit))
+                {
+                    const receipt = try std.fmt.allocPrint(arena, "Native tool {s} available for the next turn.", .{t.qualified_name});
+                    progress.selected = .{ .name = t.qualified_name, .description = t.description, .parameters_json = t.input_schema_json };
+                    break :blk receipt;
+                }
+                break :blk try log.previewText(arena, try std.fmt.allocPrint(arena, "{s}\n{s}", .{ t.description, t.input_schema_json }), 4000);
             },
         };
     }
@@ -585,7 +792,7 @@ pub const Agent = struct {
             return arena.dupe(u8, "Skill path escapes skill directory.");
         const content = tools.file.read(arena, self.io, full, .limited(1 << 20)) catch |err|
             return std.fmt.allocPrint(arena, "Failed reading skill {s}/{s}: {s}", .{ name, sub, @errorName(err) });
-        return obs.truncateTokens(arena, content, 8000);
+        return content;
     }
 
     inline fn emitEvent(self: *Agent, ev: Event) void {
@@ -631,7 +838,7 @@ fn formatFileRead(arena: std.mem.Allocator, io: std.Io, args: FileReadArgs) ![]c
     while (it.next()) |line| : (ln += 1) {
         try w.print("{d}: {s}\n", .{ ln, line });
     }
-    return obs.truncateTokens(arena, aw.written(), 3000);
+    return aw.written();
 }
 
 fn formatGrep(arena: std.mem.Allocator, io: std.Io, args: GrepArgs) ![]const u8 {
@@ -651,7 +858,7 @@ fn formatGrep(arena: std.mem.Allocator, io: std.Io, args: GrepArgs) ![]const u8 
                 try w.print("{s}:{d}{c}{s}\n", .{ target, b.start_line + k, sep, line });
             }
         }
-        return obs.truncateTokens(arena, aw.written(), 2500);
+        return aw.written();
     }
 
     const hits = try tools.search.grepPath(arena, io, args.pattern, target, tools.search.default_max_hits);
@@ -662,7 +869,7 @@ fn formatGrep(arena: std.mem.Allocator, io: std.Io, args: GrepArgs) ![]const u8 
     for (hits) |h| {
         try w.print("{s}:{d}:{s}\n", .{ h.path, h.line, h.text });
     }
-    return obs.truncateTokens(arena, aw.written(), 2500);
+    return aw.written();
 }
 
 fn formatGlob(arena: std.mem.Allocator, pattern: []const u8, paths: []const []const u8) ![]const u8 {
@@ -671,7 +878,7 @@ fn formatGlob(arena: std.mem.Allocator, pattern: []const u8, paths: []const []co
     const w = &aw.writer;
     try w.print("Matched {d} paths:\n", .{paths.len});
     for (paths) |p| try w.print("{s}\n", .{p});
-    return obs.truncateTokens(arena, aw.written(), 2000);
+    return aw.written();
 }
 
 fn formatOutline(arena: std.mem.Allocator, io: std.Io, args: OutlineArgs) ![]const u8 {
@@ -682,24 +889,13 @@ fn formatOutline(arena: std.mem.Allocator, io: std.Io, args: OutlineArgs) ![]con
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     for (res.entries) |e| try w.print("{d}: {s}\n", .{ e.line, e.text });
-    return obs.truncateTokens(arena, aw.written(), 2000);
+    return aw.written();
 }
 
 fn formatHttp(arena: std.mem.Allocator, url: []const u8, resp: tools.http.Response) ![]const u8 {
     if (resp.timed_out) return std.fmt.allocPrint(arena, "HTTP {s} timed out.", .{url});
     if (resp.err) |e| return std.fmt.allocPrint(arena, "HTTP {s} failed: {s}", .{ url, e });
-    const clipped = try obs.truncateTokens(arena, resp.body, 2500);
-    return std.fmt.allocPrint(arena, "HTTP {d} ({d} bytes):\n{s}", .{ resp.status, resp.body.len, clipped });
-}
-
-fn formatBashResult(arena: std.mem.Allocator, r: tools.Result) ![]u8 {
-    if (r.timed_out) return arena.dupe(u8, "Command timed out and was terminated.");
-    const out = try obs.optimizeStream(arena, r.stdout, 1500);
-    const err = try obs.optimizeStream(arena, r.stderr, 800);
-    if (err.len == 0) {
-        return std.fmt.allocPrint(arena, "exit_code={d}\n{s}", .{ r.exit_code, out });
-    }
-    return std.fmt.allocPrint(arena, "exit_code={d}\n--- stdout ---\n{s}\n--- stderr ---\n{s}", .{ r.exit_code, out, err });
+    return std.fmt.allocPrint(arena, "HTTP {d} ({d} bytes):\n{s}", .{ resp.status, resp.body.len, resp.body });
 }
 
 fn formatRecall(arena: std.mem.Allocator, sess: *const session.Session, args: RecallArgs) ![]const u8 {
@@ -747,15 +943,6 @@ fn toolErrorText(arena: std.mem.Allocator, err: anyerror) ![]u8 {
         else => @errorName(err),
     };
     return std.fmt.allocPrint(arena, "Error: {s}", .{hint});
-}
-
-fn historyBytes(messages: []const llm.Message) usize {
-    var total: usize = 0;
-    for (messages) |m| {
-        total += m.content.len;
-        for (m.tool_calls) |tc| total += tc.name.len + tc.arguments.len;
-    }
-    return total;
 }
 
 fn pathHasDotDot(p: []const u8) bool {
@@ -860,4 +1047,53 @@ test "agent: confirm hook can deny a tool call gracefully" {
     defer gpa.free(reply);
     try std.testing.expectEqualStrings("Understood, cancelled.", reply);
     try std.testing.expect(std.mem.indexOf(u8, sess.items()[2].content, "Denied by user") != null);
+}
+
+test "agent: catalog approval names the real MCP tool and denial prevents dispatch" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const name = "mcp__demo__add";
+    const args = "{\"arguments\":{\"a\":23,\"b\":19},\"name\":\"mcp__demo__add\"}";
+    const Mock = struct {
+        confirmed: bool = false,
+
+        fn complete(_: *anyopaque, _: std.mem.Allocator, messages: []const llm.Message, _: llm.ChatOptions) anyerror!llm.Completion {
+            if (messages.len > 1) return .{ .content = "cancelled" };
+            return .{ .tool_calls = &.{.{ .id = "c1", .name = "mcp_call", .arguments = args }} };
+        }
+
+        fn ask(ctx: *anyopaque, operation: []const u8, raw: []const u8) ConfirmDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.confirmed = std.mem.eql(u8, operation, name) and std.mem.eql(u8, raw, args);
+            return .deny;
+        }
+    };
+
+    var mcp = tools.mcp.Manager.init(gpa, io, .{});
+    defer mcp.deinit();
+    try mcp.tools.append(gpa, .{
+        .server_index = 0,
+        .server_name = "demo",
+        .tool_name = "add",
+        .qualified_name = name,
+        .description = "Add",
+        .input_schema_json = "{}",
+    });
+    var mock = Mock{};
+    var ag = Agent{
+        .io = io,
+        .complete_ctx = &mock,
+        .complete_fn = Mock.complete,
+        .mcp = &mcp,
+        .mcp_inline_limit = 0,
+        .policy_mode = .confirm,
+        .confirm = .{ .ctx = &mock, .askFn = Mock.ask },
+    };
+    var sess = session.Session.init("confirm_catalog");
+    defer sess.deinit(gpa);
+    try sess.append(gpa, .user, "add");
+    const reply = try ag.run(gpa, &sess);
+    defer gpa.free(reply);
+    try std.testing.expect(mock.confirmed);
+    try std.testing.expect(std.mem.startsWith(u8, sess.items()[2].content, "[Denied by user]"));
 }

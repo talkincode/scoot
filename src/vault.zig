@@ -172,7 +172,7 @@ pub const Vault = struct {
     pub fn listNames(self: *const Vault, arena: std.mem.Allocator) ![][]const u8 {
         const names = try arena.alloc([]const u8, self.entries.items.len);
         for (self.entries.items, 0..) |e, i| names[i] = e.name;
-        std.mem.sort([]const u8, names, {}, struct {
+        std.sort.heap([]const u8, names, {}, struct {
             fn lessThan(_: void, a: []const u8, b: []const u8) bool {
                 return std.mem.lessThan(u8, a, b);
             }

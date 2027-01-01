@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **<1 MB 纯静态单文件**：`ReleaseSmall` 编译产物 macOS arm64 约 879 KB，Linux `x86_64-linux-musl` 纯静态约 925 KB，Linux `aarch64-linux-musl` 纯静态约 833 KB。
+- **Linux 静态单文件**。CI 检查 `x86_64-linux-musl` 和 `aarch64-linux-musl` 的精简版 `ReleaseSmall` 产物，每个上限 1,000,000 字节。这两种构建与 macOS 精简版默认省略栈展开表。调试时可加 `-Dstrip=false` 保留。
 - **内置纯 Zig 全屏 TUI**（`scoot` / `scoot tui`）：基于 POSIX `termios` 与 ANSI 转义零依赖实现，支持 SSE 实时流式输出（含 `reasoning_content` 思考流）、顶栏实时 token/吞吐速度显示、CJK 宽字符换行与滚动、内联单键工具确认（`[y]/[a]/[n]`）及 `/help`、`/clear`、`/model`、`/mode`、`/mcp`、`/vault`、`/usage`、`/skills`、`/sessions`、`/resume`、`/exit`。
 - **顺手的 Unix CLI**：
   - 直接提问：`scoot "总结当前目录结构"`（免打 `-e`）
@@ -16,7 +16,7 @@
   - 会话续聊：`scoot -c "改成英文"` 或 `scoot --resume <id>`
   - 自动放行：`scoot -y "运行 zig build test 并修复报错"`
 - **现代化 LLM 接入**：原生 OpenAI Chat Completions（`/v1/chat/completions`）+ 原生 `tools` / `tool_calls` + SSE 流式传输，单轮支持多工具调用。
-- **持久化 MCP 客户端**：每个会话连接一次（复用 stdio 子进程与 Streamable HTTP `Mcp-Session-Id`），自动执行 `tools/list` 发现工具并以 `mcp__<server>__<tool>` 原生暴露给模型；可用 `scoot mcp` 实时排查连接与工具列表。
+- **持久化 MCP 客户端**。启动时连接并执行 `tools/list`，复用 stdio 进程或 HTTP 会话。允许使用的工具总数不超过 8 个时直接提供完整定义，超过时通过 `mcp_search`、`mcp_describe`、`mcp_call` 按需查询和调用，沿用白名单与审批策略。每次最多为下一轮加载一个选中的原生工具定义，额外或过大的定义通过限长预览返回，可配合 `mcp_call` 调用。可在 `[mcp]` 下调整 `inline_limit`，用 `scoot mcp` 检查连接。
 - **本地加密保险库（Vault）**：使用 `XChaCha20-Poly1305` AEAD 加密存储机密于 `~/.scoot/vault.enc`（默认自动生成本机 `0600` 密钥文件，设置 `SCOOT_VAULT_PASSPHRASE` 时自动切换 PBKDF2-HMAC-SHA256 口令派生）。支持 CLI 隐藏回显输入（`scoot vault set <name>`）、管道写入以及 TUI 掩码输入（`/vault set <name>`），在 `config.toml`、MCP 环境变量/请求头及 `http_request` 工具中均可通过 `vault:<name>` 或 `value_vault` 按名引用，并自动脱敏审计日志。
 - **实用内置工具集**：`bash`（保留业务 CLI 环境变量，仅剥离 Scoot 自身 `api_key_env`）、`file_read`（带 1-based 行号）、`file_write`（自动创建父目录）、`file_edit`、`grep`（支持目录递归与单文件）、`glob`、`outline`、`http_request`、`skill`（默认自动加载 `~/.agents/skills` 与 `.agents/skills`）、`recall`。
 
@@ -46,6 +46,14 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 使用 Zig 0.17.0、Android NDK 28.2.13676358 执行 `make android-arm64`，产物为 `zig-out/android-arm64/bin/scoot`，通过系统的 `/system/bin/linker64` 动态链接 bionic。Linux musl 的静态产物和体积预算单独验证。详见 [Android 构建及单轮 CLI 约定](android.md)。
 
 单轮执行返回 `3` 且标准错误含 `SessionSaveFailed` 时，回复已输出，但本轮上下文没有保存。请保留回复，核对上次保存的记录，避免自动重发。脚本应按明确的会话 ID 恢复，并确保每个会话同时只有一个写入者。
+
+## 长任务与回复恢复
+
+模型因输出上限截断正文时，Scoot 会自动续写。空回复会触发重试。每条回复最多追加两次请求，均计入 `max_turns`。续写期间禁用工具。包含工具调用的截断批次会在执行前报错。如果前面已有完成的批次，手动重试前请先核对它们的执行结果。
+
+工具输出过长时，预览中可能会出现 `[recall output_id=…]`。模型可用 `recall` 携带该 ID 搜索关键词，或按起始行号（从 1 开始）和行数回查，恢复同一会话后仍可用。缓存会遮盖已知密钥，以明文保存在 `state/sessions/<id>.outputs/`，每个会话最多 8 条，每条上限 2 MiB。条目 7 天后失效，该会话下次写入缓存时清理。在 `[tools]` 下设置 `cache_outputs = false` 可关闭缓存，已有文件和常规会话记录会保留。
+
+工具执行后，下一次模型请求会附带轮次、耗时和上下文占用估算。在 `[agent]` 下设置 `budget_feedback = false` 可关闭自动提示。模型仍可通过 `context_status` 查询状态，使用 `context_pin` 固定最多 4 组消息（合计 4,096 字节，序号 0 清空），或用 `context_compact` 提交至多 2,048 字节的摘要。压缩后仍可用 `recall` 查看原始会话记录。必须保留的消息超出预算时会返回 `ContextBudgetExceeded`。
 
 ## 多模型配置与切换
 
@@ -121,6 +129,10 @@ env = [{ name = "GITHUB_PERSONAL_ACCESS_TOKEN", value_vault = "github_token" }]
 ```sh
 # 单元测试
 zig build test
+
+# 离线 Agent 和 MCP 回归测试
+zig build -Doptimize=ReleaseSmall
+python3 eval/agent_smoke.py
 
 # 全量隔离端到端评估（含 <1 MB 纯静态体积门禁 + 实时 LLM + MCP + Vault + TUI）
 make eval
