@@ -7,6 +7,7 @@
 # default = "local"
 base_url = "http://127.0.0.1:8900/v1"
 model = "Qwen4-35B-A3B-4bit"
+# One completion deadline includes backoff and a possible smaller request.
 timeout_ms = 180000
 # Reference an encrypted secret stored via `scoot vault set openai`:
 # api_key = "vault:openai"     # or: api_key_vault = "openai"
@@ -105,8 +106,10 @@ include_agents_skills = true
 extra_paths = []
 
 [mcp]
-# Connect once and run tools/list. Above this total number of allowed tools,
-# send mcp_search, mcp_describe and mcp_call in place of the full schemas.
+# Above this many servers, advertise their names and connect on named search.
+# Set 0 to defer all connections. Readonly runs never connect to MCP.
+eager_limit = 5
+# For eager connections, use search/describe/call above this allowed tool count.
 # Set 0 for on-demand schemas with any nonempty catalog.
 inline_limit = 8
 # `allowed_tools` is optional (omit to allow all tools on that server).

@@ -8,7 +8,7 @@ const tools = @import("tools/tools.zig");
 
 const Allocator = std.mem.Allocator;
 const slots = 8;
-const max_body = 2 * 1024 * 1024;
+const max_body = tools.bash.capture_bytes;
 const id_bytes = 17;
 const max_age_s = 7 * 24 * 3600;
 const stderr_mark = "--- stderr ---\n";
@@ -145,20 +145,31 @@ pub const Log = struct {
         const w = &result.writer;
         if (r.timed_out)
             try w.writeAll("Command timed out and was terminated.")
+        else if (r.output_limit_hit)
+            try w.writeAll("Command exceeded 32 MiB output limit and was terminated.")
         else
             try w.print("exit_code={d}", .{r.exit_code});
         if (cap < 64) return clippedPrefix(result.written(), cap);
         const env_values = if (self.env) |env| try secret.collectSecretEnvValues(arena, env, &.{}) else &.{};
-        const out = try clean(arena, try obs.stripAnsi(arena, r.stdout), self.secrets, env_values);
-        const err = try clean(arena, try obs.stripAnsi(arena, r.stderr), self.secrets, env_values);
+        var o = try Stream.init(arena, r.stdout, r.stdout_omitted, self.secrets, env_values);
+        var e = try Stream.init(arena, r.stderr, r.stderr_omitted, self.secrets, env_values);
+        if (r.output_limit_hit or r.timed_out) {
+            try o.maskPartialEnd(arena, self.secrets, env_values);
+            try e.maskPartialEnd(arena, self.secrets, env_values);
+        }
+        // Split fairly when both streams grow, lending either unused share to the other.
+        const out = try o.fit(arena, @max(max_body / 2, max_body -| e.size()));
+        const err = try e.fit(arena, max_body - out.len);
+        const missing = o.missing + e.missing;
+        if (missing != 0) try w.print(" [{d} bytes omitted from capture]", .{missing});
         const stdout = try obs.collapseBlank(arena, out);
         const stderr = try obs.collapseBlank(arena, err);
-        // Reserve space for the exit code, reference and stream labels.
-        const available = cap -| 96;
+        // Reserve space for the reference and both stream labels.
+        const available = cap -| (result.written().len + 72);
         const out_cap = if (stderr.len == 0) available else @min(stdout.len, @max(available / 2, available -| stderr.len));
         const a = try preview(arena, stdout, 1500, out_cap);
         const b = try preview(arena, stderr, 800, available - a.len);
-        if (a.ptr != stdout.ptr or b.ptr != stderr.ptr or out.len + err.len > cap) {
+        if (missing != 0 or a.ptr != stdout.ptr or b.ptr != stderr.ptr or out.len + err.len > cap) {
             try w.writeByte(' ');
             try w.writeAll(try self.reference(arena, out, err));
         }
@@ -169,7 +180,7 @@ pub const Log = struct {
             try w.writeAll("\n" ++ stderr_mark);
             try w.writeAll(b);
         }
-        return result.written();
+        return clippedPrefix(result.written(), cap);
     }
 
     pub fn recall(self: Log, arena: Allocator, args: RecallArgs) ![]const u8 {
@@ -225,6 +236,78 @@ pub const Log = struct {
     }
 };
 
+const gap_reserve = 48;
+const gap_format = "{s}\n...(omitted middle {d} bytes)\n{s}";
+
+const Stream = struct {
+    head: []const u8,
+    tail: []const u8 = "",
+    missing: usize = 0,
+
+    fn init(arena: Allocator, bytes: []const u8, missing: usize, secrets: []const []const u8, env: []const []const u8) !Stream {
+        const end = if (missing == 0) bytes.len else bytes.len / 2;
+        const head = try clean(arena, try obs.stripAnsi(arena, bytes[0..end]), secrets, env);
+        if (missing == 0) return .{ .head = head };
+        const tail = try clean(arena, try obs.stripAnsi(arena, bytes[end..]), secrets, env);
+
+        // A secret may straddle either edge of the discarded middle. Mask full
+        // matches first, then drop the longest possible partial match on each
+        // side. Never concatenate the raw halves or parse ANSI across the gap.
+        var guard: usize = 0;
+        for (secrets) |s| guard = @max(guard, s.len -| 1);
+        for (env) |s| guard = @max(guard, s.len -| 1);
+        const left = clippedPrefix(head, head.len -| guard);
+        const right = suffix(tail, tail.len -| guard);
+        return .{
+            .head = left,
+            .tail = right,
+            .missing = missing + head.len - left.len + tail.len - right.len,
+        };
+    }
+
+    // A hard stop can cut the final token mid-write on either pipe. Full
+    // matches have already been redacted. Bound comparisons for large values.
+    fn maskPartialEnd(self: *Stream, arena: Allocator, secrets: []const []const u8, env: []const []const u8) !void {
+        const last = if (self.missing == 0) &self.head else &self.tail;
+        const text = last.*;
+        var remove: usize = 0;
+        for ([_][]const []const u8{ secrets, env }) |values| {
+            for (values) |s| {
+                if (s.len < 6) continue;
+                var n = @min(s.len - 1, text.len);
+                while (n > remove) : (n -= 1) {
+                    const check = @min(n, 64);
+                    if (std.mem.startsWith(u8, text[text.len - n ..], s[0..check])) {
+                        remove = n;
+                        break;
+                    }
+                }
+            }
+        }
+        if (remove > 0) last.* = try std.mem.concat(arena, u8, &.{ clippedPrefix(text, text.len - remove), secret.redaction_placeholder });
+    }
+
+    fn size(self: Stream) usize {
+        return self.head.len + self.tail.len + @as(usize, if (self.missing > 0) gap_reserve else 0);
+    }
+
+    fn fit(self: *Stream, arena: Allocator, cap: usize) ![]const u8 {
+        if (self.missing == 0 and self.head.len <= cap) return self.head;
+        const available = cap - gap_reserve;
+        const tail = if (self.missing == 0) self.head else self.tail;
+        const left = clippedPrefix(self.head, @max(available / 2, available -| tail.len));
+        const right = suffix(tail, available - left.len);
+        self.missing += self.head.len + self.tail.len - left.len - right.len;
+        return std.fmt.allocPrint(arena, gap_format, .{ left, self.missing, right });
+    }
+};
+
+fn suffix(text: []const u8, cap: usize) []const u8 {
+    var start = text.len -| cap;
+    while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
+    return text[start..];
+}
+
 fn clean(arena: Allocator, text: []const u8, secrets: []const []const u8, env: []const []const u8) ![]const u8 {
     const safe = try secret.redactSecretsInText(arena, text, secrets);
     const bytes = try secret.redactSecretsInText(arena, safe, env);
@@ -263,11 +346,9 @@ fn preview(arena: Allocator, text: []const u8, tokens: usize, cap: usize) ![]con
     const short = try obs.truncateTokens(arena, text, tokens);
     if (short.len <= cap and (tokens == 0 or obs.estimateTokens(short) <= tokens +| 32)) return short;
     const limit = @min(cap, text.len, if (tokens == 0) cap else tokens *| 3);
-    if (limit <= 16) return "..."[0..@min(limit, 3)];
-    const half = limit / 2 - 8;
-    const lo = boundary(text, half);
-    const hi = boundary(text, text.len - half);
-    return std.fmt.allocPrint(arena, "{s}\n...\n{s}", .{ text[0..lo], text[hi..] });
+    if (limit <= gap_reserve) return "..."[0..@min(limit, 3)];
+    var stream: Stream = .{ .head = text };
+    return stream.fit(arena, limit);
 }
 
 const testing = std.testing;
@@ -429,5 +510,83 @@ test "Bash preview never overflows a tiny budget, even with binary data and two 
         const display = try log.format(a, .{ .stdout = output, .stderr = output, .exit_code = std.math.minInt(i32) });
         try testing.expect(display.len <= cap);
         try testing.expect(std.unicode.utf8ValidateSlice(display));
+    }
+}
+
+test "Bash cache marks gaps and hides partial secrets along both cut edges" {
+    const io = testing.io;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try temp.dir.realPath(io, &buf)];
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("SERVICE_TOKEN", "SENSITIVE-END");
+    const log: Log = .{ .io = io, .sessions_dir = home, .session_id = "gap", .secrets = &.{"START-PRIVATE"}, .env = &env };
+    // Separate matches cross the beginning and end of the missing middle.
+    const head = "start " ++ repeat("a", 100) ++ "START-PRIV";
+    const tail = "SITIVE-END" ++ repeat("b", 100) ++ " final";
+    try testing.expectEqual(head.len, tail.len);
+    const text = try log.format(a, .{
+        .stdout = head ++ tail,
+        .stdout_omitted = 1234,
+        .stderr = "error SENSITIVE-END",
+        .exit_code = 7,
+    });
+    const marker = "[recall output_id=";
+    const offset = (std.mem.indexOf(u8, text, marker) orelse return error.MissingId) + marker.len;
+    const raw = try log.load(a, text[offset..][0..id_bytes]);
+    try testing.expect(std.mem.startsWith(u8, text, "exit_code=7 [1258 bytes omitted from capture]"));
+    for ([_][]const u8{ text, raw }) |view| {
+        for ([_][]const u8{ "start ", " final", "omitted middle 1258 bytes", "error [REDACTED]" }) |part|
+            try testing.expect(std.mem.indexOf(u8, view, part) != null);
+        try testing.expect(std.mem.indexOf(u8, view, "SITIVE-END") == null);
+        try testing.expect(std.mem.indexOf(u8, view, "START-PRIV") == null);
+    }
+}
+
+test "Bash cache shares one body budget and keeps both streams' Unicode ends" {
+    const io = testing.io;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try temp.dir.realPath(io, &buf)];
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const log: Log = .{ .io = io, .sessions_dir = home, .session_id = "mixed" };
+    const bytes = try a.alloc(u8, 1200000);
+    var start: usize = 0;
+    while (start < bytes.len) : (start += 3) @memcpy(bytes[start..][0..3], "中");
+    const out = try std.mem.concat(a, u8, &.{ "out-head", bytes, "out-tail" });
+    const err = try std.mem.concat(a, u8, &.{ "err-head", bytes, "err-tail" });
+    const display = try log.format(a, .{ .stdout = out, .stderr = err, .exit_code = 19 });
+    const marker = "[recall output_id=";
+    const offset = (std.mem.indexOf(u8, display, marker) orelse return error.MissingId) + marker.len;
+    const raw = try log.load(a, display[offset..][0..id_bytes]);
+    try testing.expect(raw.len <= max_body + stderr_mark.len + 1);
+    for ([_][]const u8{ display, raw }) |view| {
+        try testing.expect(std.unicode.utf8ValidateSlice(view));
+        for ([_][]const u8{ "out-head", "out-tail", "err-head", "err-tail", "omitted" }) |part|
+            try testing.expect(std.mem.indexOf(u8, view, part) != null);
+    }
+}
+
+test "Bash hard limits hide a secret prefix at an interrupted write" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const log: Log = .{ .io = testing.io, .sessions_dir = null, .session_id = "cut", .secrets = &.{"private-key"} };
+    for ([_]bool{ false, true }) |timeout| {
+        const text = try log.format(state.allocator(), .{
+            .stdout = "head private-k",
+            .stderr = "error private",
+            .timed_out = timeout,
+            .output_limit_hit = !timeout,
+        });
+        try testing.expect(std.mem.indexOf(u8, text, "private") == null);
+        try testing.expect(std.mem.indexOf(u8, text, "head [REDACTED]") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "error [REDACTED]") != null);
     }
 }

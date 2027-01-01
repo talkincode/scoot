@@ -16,7 +16,7 @@ No Node, no Python, no runtime dependencies — copy a single static binary to y
   - Session resume: `scoot -c "continue from there"` or `scoot --resume <id>`
   - Auto-approve mode: `scoot -y "run zig build test and fix failures"`
 - **Native OpenAI Chat Completions + Tool Calling + SSE Streaming** (`/v1/chat/completions`), supporting multi-tool turns and reasoning models.
-- **Persistent MCP client**. Scoot connects once, runs `tools/list` and reuses the stdio process or HTTP session. Up to eight allowed tools are exposed directly. Larger catalogs use `mcp_search`, `mcp_describe` and `mcp_call` with the same allowlist and approval policy. `mcp_describe` can load one native definition for the next request. Additional or large schemas are returned as bounded previews for use with `mcp_call`. Set `inline_limit` in `[mcp]` to change the threshold. Inspect connections with `scoot mcp`.
+- **Persistent MCP client**. Readonly runs never start MCP processes or make MCP requests. Other runs reuse stdio processes or HTTP sessions. For larger server sets, the model sees server names first and connects through `mcp_search` on demand.
 - **Encrypted Secret Vault**: stores API keys and tokens in `~/.scoot/vault.enc` (`XChaCha20-Poly1305` AEAD; machine-local `0600` keyfile by default, or PBKDF2-HMAC-SHA256 when `SCOOT_VAULT_PASSPHRASE` is set). Create secrets via hidden TTY input (`scoot vault set <name>`), stdin pipe, or TUI masked editor (`/vault set <name>`), and reference them by name (`vault:<name>` / `value_vault`) in `config.toml`, MCP servers, and `http_request` headers/URLs/body.
 - **Pragmatic Built-in Tools**: `bash`, `file_read` (1-based line numbers), `file_write` (auto `mkdir -p`), `file_edit`, `grep` (recursive directory & file search), `glob`, `outline`, `http_request`, `skill` (`~/.agents/skills` & `.agents/skills` enabled by default), and `recall`.
 
@@ -55,9 +55,15 @@ For one-shot prompts, exit status `3` with `SessionSaveFailed` on stderr means t
 
 Scoot continues text cut off by the model's output limit and retries blank replies. A reply gets at most two additional requests within `max_turns`. Continuations have no tools. A truncated tool batch fails before execution. On failure, check any effects of earlier completed batches before retrying.
 
+On an explicit `context_length_exceeded` error, Scoot compacts the active view and retries once only if the serialized request shrinks. It preserves the archive, current prompt, pins and latest tool receipts. If needed, the preview of an older long initial prompt is limited to 1 KiB.
+
+Temporary HTTP 429, 500, 502, 503 and 504 responses can trigger up to two retries with 200 and 400 ms backoff. Integer `Retry-After` seconds can extend the wait. Scoot returns the error if the value exceeds five seconds, is unsupported or cannot fit the remaining time. Compaction, delays and retries share one `backend.timeout_ms` deadline. Authentication failures, exhausted quota, generic HTTP 413 and interrupted streams do not trigger retries. Only the current model request is retried. Tools never replay.
+
 Scoot ignores SSE `data: null` keepalives and matches tool fragments by call ID, using `index` only when the match is unambiguous. An ambiguous fragment rejects the whole batch before any call runs.
 
 The `bash` timeout covers output collection and waiting for the shell to exit, even after both output streams close. On timeout or output overflow, Scoot kills the command's process group. Timeout results include a bounded preview of captured stdout and stderr with known secrets masked. When the CLI handles `SIGINT` or `SIGTERM`, it cleans up the group before exiting. An unconfirmed shutdown leaves a pending tool receipt for inspection. Processes that leave the group can survive, as can commands running when Scoot itself receives `SIGKILL`.
+
+Long command previews show redacted head and tail excerpts, omitted amounts and the actual exit code when the command exits normally. The cache keeps up to 2 MiB of combined stdout and stderr with an explicit gap for missing bytes. Scoot terminates the group above 32 MiB of combined output. The time limit still applies.
 
 Clipped tool output can include a `[recall output_id=…]` marker. The model can use `recall` with that ID plus a query or a 1-based line offset and limit, including after resume. Scoot masks known secrets and stores up to eight plaintext outputs of up to 2 MiB each under `state/sessions/<id>.outputs/`. Entries expire after seven days and are removed on the next cache write for that session. Set `cache_outputs = false` under `[tools]` to disable this cache. This leaves existing files and normal session history in place.
 
@@ -79,6 +85,14 @@ Scoot syncs call metadata before dispatch and records results in `state/sessions
 Use `--tool-profile minimal` or set `tool_profile = "minimal"` under `[agent]` for a shorter default system prompt and fewer built-in tools. This disables `outline` and `http_request`, plus `grep` and `glob` outside readonly mode. Existing permissions, skills and MCP settings still apply. Use `--readonly` to restrict writes and shell access. The default is `full`, which you can restore per run with `--tool-profile full`.
 
 Under `[skills]`, set `trusted_project_dirs = ["/absolute/physical/project"]` to restrict project skill discovery to exact physical directory matches. Use `[]` to disable project discovery or omit the setting to keep `include_project_skills` behavior. User skills and explicitly configured extra paths are unaffected.
+
+### MCP connections and discovery
+
+Under `[mcp]`, `eager_limit` defaults to 5. Above this server count, `mcp_search` lists names. Search with `{"server":"github","query":"issue"}` to connect just that server and reuse it on later calls. Set `eager_limit = 0` to defer all connections. The explicit `scoot mcp` diagnostic connects to every configured server.
+
+Eager connections expose native schemas up to `inline_limit` allowed tools in total (default 8). Larger catalogs and deferred servers use `mcp_search`, `mcp_describe` and `mcp_call` with the same allowlists and approvals. A description can load one native definition for the next request. Additional or large schemas return bounded previews.
+
+All `tools/list` pages for a server share one `tools.timeout_ms` deadline. Each server is limited to 16 pages, 1,024 tools before filtering, 2 MiB per response and 4 MiB in total. Scoot applies `allowed_tools` on every page. A repeated cursor or exceeded limit discards that server’s entire catalog while leaving other servers available.
 
 ### Optional progress events
 
@@ -161,6 +175,8 @@ zig build test
 zig build -Doptimize=ReleaseSmall
 python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
+python3 eval/p3_smoke.py
+python3 eval/p4_smoke.py
 
 # Full hermetic E2E evaluation (size gate + live LLM + MCP + Vault + PTY TUI)
 make eval

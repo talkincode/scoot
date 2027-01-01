@@ -7,14 +7,18 @@ const proc = @import("proc.zig");
 const Result = @import("tools.zig").Result;
 
 pub const default_timeout_ms: u64 = 30_000;
+pub const capture_bytes = 2 << 20;
+const total_limit = 32 << 20;
 
 /// Bash execution options. Defaults are sandbox guardrails: bounded time and output.
 pub const Options = struct {
     /// Hard timeout in milliseconds. 0 means use the module default.
     timeout_ms: u64 = default_timeout_ms,
-    /// Stdout byte limit; exceeding it terminates with an error.
+    /// Agent logs keep both ends and drain up to a combined hard ceiling.
+    /// Other callers (especially credential commands) require exact output.
+    capture_log: bool = false,
+    /// Hard limits for exact output, ignored in log mode.
     stdout_limit: usize = 1 << 20,
-    /// Stderr byte limit.
     stderr_limit: usize = 1 << 20,
     /// Working directory; null inherits the current process cwd.
     cwd: ?[]const u8 = null,
@@ -85,15 +89,16 @@ pub fn run(gpa: std.mem.Allocator, io: Io, command: []const u8, opts: Options) !
     defer child.stdout.?.close(io);
     defer child.stderr.?.close(io);
 
-    var output = [2]std.ArrayList(u8){ .empty, .empty };
-    defer for (&output) |*list| list.deinit(gpa);
-    var timed_out = false;
-    const code = collect(gpa, io, child, deadline, &output, .{ opts.stdout_limit, opts.stderr_limit }) catch |err| blk: {
+    var output = [2]Capture{ .{}, .{} };
+    defer for (&output) |*stream| stream.bytes.deinit(gpa);
+    var result: Result = .{};
+    result.exit_code = collect(gpa, io, child, deadline, &output, opts) catch |err| blk: {
         // Do not signal a potentially reused PID after an external reaper.
         if (err == error.ChildGone) return error.CommandTerminationFailed;
         try terminate(io, child.id.?);
         switch (err) {
-            error.Timeout => timed_out = true,
+            error.Timeout => result.timed_out = true,
+            error.OutputLimit => result.output_limit_hit = true,
             error.StreamTooLong => return .{
                 .exit_code = -1,
                 .stderr = try gpa.dupe(u8, "[scoot] command output exceeded the limit and was terminated"),
@@ -102,10 +107,41 @@ pub fn run(gpa: std.mem.Allocator, io: Io, command: []const u8, opts: Options) !
         }
         break :blk -1;
     };
-    const stdout = try output[0].toOwnedSlice(gpa);
-    errdefer gpa.free(stdout);
-    return .{ .stdout = stdout, .stderr = try output[1].toOwnedSlice(gpa), .exit_code = code, .timed_out = timed_out };
+    result.stdout_omitted = output[0].omitted;
+    result.stderr_omitted = output[1].omitted;
+    result.stdout = try output[0].finish(gpa);
+    errdefer gpa.free(result.stdout);
+    result.stderr = try output[1].finish(gpa);
+    return result;
 }
+
+/// The second half becomes a ring once the retained window fills. Rotate
+/// just once at EOF, so draining a verbose command stays linear.
+const Capture = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    omitted: usize = 0,
+
+    fn append(self: *Capture, gpa: std.mem.Allocator, chunk: []const u8) !void {
+        const n = @min(chunk.len, capture_bytes - self.bytes.items.len);
+        try self.bytes.appendSlice(gpa, chunk[0..n]);
+        if (n == chunk.len) return;
+        const tail = self.bytes.items[capture_bytes / 2 ..];
+        const rest = chunk[n..];
+        const pos = self.omitted % tail.len;
+        const first = @min(rest.len, tail.len - pos);
+        @memcpy(tail[pos..][0..first], rest[0..first]);
+        @memcpy(tail[0 .. rest.len - first], rest[first..]);
+        self.omitted += rest.len;
+    }
+
+    fn finish(self: *Capture, gpa: std.mem.Allocator) ![]u8 {
+        if (self.omitted > 0) {
+            const tail = self.bytes.items[capture_bytes / 2 ..];
+            std.mem.rotate(u8, tail, self.omitted % tail.len);
+        }
+        return self.bytes.toOwnedSlice(gpa);
+    }
+};
 
 /// The child remains unreaped while either pipe is open. This pins its PID
 /// (also the process group ID) even if a descendant outlives the shell.
@@ -114,9 +150,11 @@ fn collect(
     io: Io,
     child: std.process.Child,
     deadline: Io.Clock.Timestamp,
-    output: *[2]std.ArrayList(u8),
-    limits: [2]usize,
+    output: *[2]Capture,
+    opts: Options,
 ) !i32 {
+    const limits = [2]usize{ opts.stdout_limit, opts.stderr_limit };
+    var remaining_bytes: usize = total_limit;
     var fds = [_]posix.pollfd{
         .{ .fd = child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = child.stderr.?.handle, .events = posix.POLL.IN, .revents = 0 },
@@ -135,15 +173,21 @@ fn collect(
         // Periodically check cancellation even when a command is silent.
         const ms = @min(50, std.math.divCeil(i96, remaining, std.time.ns_per_ms) catch unreachable);
         if (try posix.poll(&fds, @intCast(ms)) == 0) continue;
-        for (&fds, output, limits) |*fd, *list, limit| {
+        for (&fds, output, limits) |*fd, *stream, limit| {
             if (fd.fd < 0 or fd.revents == 0) continue;
             const n = try posix.read(fd.fd, &buf);
             if (n == 0) {
                 fd.fd = -1;
                 continue;
             }
-            if (n > limit - list.items.len) return error.StreamTooLong;
-            try list.appendSlice(gpa, buf[0..n]);
+            if (opts.capture_log) {
+                try stream.append(gpa, buf[0..@min(remaining_bytes, n)]);
+                if (n > remaining_bytes) return error.OutputLimit;
+                remaining_bytes -= n;
+            } else {
+                if (n > limit - stream.bytes.items.len) return error.StreamTooLong;
+                try stream.bytes.appendSlice(gpa, buf[0..n]);
+            }
         }
     }
 }
@@ -273,6 +317,39 @@ test "bash: stdout and stderr limits are independent and inclusive" {
         try std.testing.expect(!r.timed_out);
         try std.testing.expect(std.mem.indexOf(u8, r.stderr, "exceeded") != null);
     }
+}
+
+test "bash: log capture keeps the first and last MiB across repeated ring wraps" {
+    const gpa = std.testing.allocator;
+    var capture: Capture = .{};
+    defer capture.bytes.deinit(gpa);
+    const bytes = try gpa.alloc(u8, 3 * capture_bytes + 71);
+    defer gpa.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @intCast(i % 251);
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const end = @min(pos + 7919, bytes.len);
+        try capture.append(gpa, bytes[pos..end]);
+        pos = end;
+    }
+    const kept = try capture.finish(gpa);
+    defer gpa.free(kept);
+    const half = capture_bytes / 2;
+    try std.testing.expectEqual(bytes.len - capture_bytes, capture.omitted);
+    try std.testing.expectEqualSlices(u8, bytes[0..half], kept[0..half]);
+    try std.testing.expectEqualSlices(u8, bytes[bytes.len - half ..], kept[half..]);
+}
+
+test "bash: agent log ceiling counts both streams and stops runaway output" {
+    const gpa = std.testing.allocator;
+    const r = try run(gpa, std.testing.io, "head -c 17000000 /dev/zero; head -c 17000000 /dev/zero >&2", .{ .capture_log = true });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    try std.testing.expect(r.output_limit_hit and !r.timed_out);
+    try std.testing.expectEqual(@as(i32, -1), r.exit_code);
+    try std.testing.expectEqual(@as(usize, capture_bytes), r.stdout.len);
+    try std.testing.expectEqual(@as(usize, capture_bytes), r.stderr.len);
+    try std.testing.expectEqual(@as(usize, total_limit), r.stdout.len + r.stderr.len + r.stdout_omitted + r.stderr_omitted);
 }
 
 test "bash: environ_map is forwarded to the child process" {

@@ -620,7 +620,10 @@ fn prepareSession(
         .vault = v_ptr,
     });
     errdefer mcp_mgr.deinit();
-    if (note == null) try mcp_mgr.connectAll(cfg.mcp.servers);
+    if (note == null) {
+        const readonly = scoot.policy.Mode.fromString(cfg.tools.policy) == .readonly;
+        try mcp_mgr.configure(cfg.mcp.servers, readonly or cfg.mcp.servers.len > cfg.mcp.eager_limit);
+    }
 
     var sess = scoot.session.Session.init(sess_id);
     errdefer sess.deinit(gpa);
@@ -1348,14 +1351,16 @@ fn runSchedulerLoop(
         _ = sched.tick(now, &run_ctx, struct {
             fn fire(raw: *anyopaque, job: *scoot.schedule.Job) void {
                 const c: *RunCtx = @ptrCast(@alignCast(raw));
-                var prep = prepareSession(c.gpa, c.arena, c.io, c.env, c.cfg, .{}, "job") catch return;
+                var cfg_job = c.cfg;
+                const eff = if (eql(cfg_job.tools.policy, "readonly")) scoot.policy.Mode.readonly else job.effectiveMode();
+                cfg_job.tools.policy = @tagName(eff);
+                var prep = prepareSession(c.gpa, c.arena, c.io, c.env, cfg_job, .{}, "job") catch return;
                 defer {
                     prep.audit_sink.close(c.io);
                     prep.mcp_mgr.deinit();
                     prep.sess.deinit(c.gpa);
                     c.gpa.free(prep.sess.id);
                 }
-                const eff = job.effectiveMode();
                 var ag = buildAgent(c.arena, c.io, c.env, c.cfg, &prep, eff, false) catch return;
                 prep.sess.append(c.gpa, .user, job.goal) catch return;
                 const reply = ag.run(c.gpa, &prep.sess) catch return;

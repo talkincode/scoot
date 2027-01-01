@@ -16,7 +16,7 @@
   - 会话续聊：`scoot -c "改成英文"` 或 `scoot --resume <id>`
   - 自动放行：`scoot -y "运行 zig build test 并修复报错"`
 - **现代化 LLM 接入**：原生 OpenAI Chat Completions（`/v1/chat/completions`）+ 原生 `tools` / `tool_calls` + SSE 流式传输，单轮支持多工具调用。
-- **持久化 MCP 客户端**。启动时连接并执行 `tools/list`，复用 stdio 进程或 HTTP 会话。允许使用的工具总数不超过 8 个时直接提供完整定义，超过时通过 `mcp_search`、`mcp_describe`、`mcp_call` 按需查询和调用，沿用白名单与审批策略。每次最多为下一轮加载一个选中的原生工具定义，额外或过大的定义通过限长预览返回，可配合 `mcp_call` 调用。可在 `[mcp]` 下调整 `inline_limit`，用 `scoot mcp` 检查连接。
+- **持久化 MCP 客户端**。只读任务不启动 MCP 进程，也不向 MCP 服务发请求。普通任务会复用 stdio 进程或 HTTP 会话。服务较多时，模型先看到服务名，再通过 `mcp_search` 按需连接。
 - **本地加密保险库（Vault）**：使用 `XChaCha20-Poly1305` AEAD 加密存储机密于 `~/.scoot/vault.enc`（默认自动生成本机 `0600` 密钥文件，设置 `SCOOT_VAULT_PASSPHRASE` 时自动切换 PBKDF2-HMAC-SHA256 口令派生）。支持 CLI 隐藏回显输入（`scoot vault set <name>`）、管道写入以及 TUI 掩码输入（`/vault set <name>`），在 `config.toml`、MCP 环境变量/请求头及 `http_request` 工具中均可通过 `vault:<name>` 或 `value_vault` 按名引用，并自动脱敏审计日志。
 - **实用内置工具集**：`bash`（保留业务 CLI 环境变量，仅剥离 Scoot 自身 `api_key_env`）、`file_read`（带 1-based 行号）、`file_write`（自动创建父目录）、`file_edit`、`grep`（支持目录递归与单文件）、`glob`、`outline`、`http_request`、`skill`（默认自动加载 `~/.agents/skills` 与 `.agents/skills`）、`recall`。
 
@@ -55,9 +55,15 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 模型因输出上限截断正文时，Scoot 会自动续写。空回复会触发重试。每条回复最多追加两次请求，均计入 `max_turns`。续写期间禁用工具。包含工具调用的截断批次会在执行前报错。如果前面已有完成的批次，手动重试前请先核对它们的执行结果。
 
+模型明确返回 `context_length_exceeded` 时，Scoot 会压缩当前上下文。只有请求体确实变小才重发一次，完整历史仍可回查。当前用户消息、固定内容和最近一批工具回执优先保留。较早的超长首条提问在必要时缩为 1 KiB 以内的预览。
+
+暂时性 HTTP 429、500、502、503、504 最多重试两次，分别等待 200 和 400 毫秒。整数秒 `Retry-After` 会延长等待，超过 5 秒、格式不支持或剩余时间不足时直接返回错误。压缩、等待和重发共享本次请求的 `backend.timeout_ms`。认证失败、额度不足、单纯的 HTTP 413 或流式响应中断不会触发重试。只重发当前模型请求，不重新运行工具。
+
 Scoot 忽略 SSE 的 `data: null` 保活事件，优先按调用 ID 合并工具调用片段，只在归属唯一时按 `index` 匹配。如果片段归属有歧义，整批调用都会在执行前被拒绝。
 
 `bash` 的超时限制覆盖输出读取和等待 Shell 退出，即使两个输出流都已关闭也有效。超时或输出超限时，Scoot 会终止命令所在的独立进程组。超时结果会保留已收集的标准输出和标准错误预览，限制长度并遮盖已知密钥。CLI 处理 SIGINT 或 SIGTERM 时会先清理进程组，无法确认终止时保留待核验记录。主动脱离进程组的子进程可能继续运行。Scoot 自身被 `SIGKILL` 强制结束时也无法清理命令。
+
+命令输出超过预览长度时，Scoot 显示脱敏首尾和省略量，正常退出的命令保留实际退出码。标准输出和标准错误合计最多缓存 2 MiB，超出时会在缓存里标明缺口。合计输出超过 32 MiB 时终止进程组，命令时限始终有效。
 
 工具输出过长时，预览中可能会出现 `[recall output_id=…]`。模型可用 `recall` 携带该 ID 搜索关键词，或按起始行号（从 1 开始）和行数回查，恢复同一会话后仍可用。缓存会遮盖已知密钥，以明文保存在 `state/sessions/<id>.outputs/`，每个会话最多 8 条，每条上限 2 MiB。条目 7 天后失效，该会话下次写入缓存时清理。在 `[tools]` 下设置 `cache_outputs = false` 可关闭缓存，已有文件和常规会话记录会保留。
 
@@ -79,6 +85,14 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 使用 `--tool-profile minimal` 或在 `[agent]` 中设置 `tool_profile = "minimal"`，可缩短默认系统提示并减少内置工具。精简模式禁用 `outline` 和 `http_request`，非只读模式下还会禁用 `grep` 和 `glob`。原有权限、技能和 MCP 配置继续生效。要限制写入和 Shell 访问，请使用 `--readonly`。默认配置为 `full`，可用 `--tool-profile full` 临时恢复。
 
 在 `[skills]` 下设置 `trusted_project_dirs = ["/absolute/physical/project"]`，仅在物理路径完全匹配时自动发现项目技能。设为 `[]` 可关闭项目自动发现，省略时沿用 `include_project_skills` 的行为。用户级技能和显式配置的额外路径不受影响。
+
+### MCP 连接与发现
+
+在 `[mcp]` 中，`eager_limit` 默认是 5。超过这个服务数时，`mcp_search` 先列出服务名，用 `{"server":"github","query":"issue"}` 查询指定服务才建立连接，后续调用复用连接。设为 0 可让所有服务按需连接。`scoot mcp` 是主动连接全部服务的诊断命令。
+
+预先连接的服务合计不超过 `inline_limit`（默认 8）个可用工具时，直接提供原生定义。较大目录和延迟连接的服务通过 `mcp_search`、`mcp_describe`、`mcp_call` 发现和调用工具，仍执行白名单和审批策略。`mcp_describe` 每轮可为下一次请求加载一个原生定义，额外或过大的定义返回预览。
+
+每个服务的 `tools/list` 分页共用一次 `tools.timeout_ms`，最多 16 页、过滤前 1,024 个工具、合计 4 MiB 响应，每页最多 2 MiB。每页都执行 `allowed_tools` 过滤。重复游标或超过限制会丢弃该服务的整个目录，不影响其他服务。
 
 ### 可选进度事件
 
@@ -163,6 +177,8 @@ zig build test
 zig build -Doptimize=ReleaseSmall
 python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
+python3 eval/p3_smoke.py
+python3 eval/p4_smoke.py
 
 # 全量隔离端到端评估（含 <1 MB 纯静态体积门禁 + 实时 LLM + MCP + Vault + TUI）
 make eval

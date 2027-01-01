@@ -56,6 +56,37 @@ pub const ChatOptions = struct {
     temperature: ?f64 = null,
     stream: bool = true,
     sink: ?StreamSink = null,
+    retry: ?*Retry = null,
+};
+
+/// One budget per completion, shared with a possible smaller-context request.
+/// This state is local only. It is never serialized into a Chat Completions body.
+pub const Retry = struct {
+    max_retries: u32 = 2,
+    context_overflow: bool = false,
+    rejected_size: ?usize = null,
+    used: u8 = 0,
+    deadline: ?std.Io.Clock.Timestamp = null,
+
+    fn begin(self: *Retry, io: std.Io, timeout_ms: u64) void {
+        if (self.deadline == null) {
+            const timeout = proc.effectiveTimeoutMs(timeout_ms, default_timeout_ms);
+            self.deadline = .fromNow(io, .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(@intCast(@min(timeout, std.math.maxInt(i64)))),
+            });
+        }
+    }
+
+    fn delay(self: *Retry, io: std.Io, after_seconds: u32) ?u32 {
+        // Do not retry earlier than requested, even for a very long Retry-After.
+        if (self.used >= @min(self.max_retries, 2) or after_seconds > 5) return null;
+        const backoff: u32 = if (self.used == 0) 200 else 400;
+        const ms = @max(backoff, after_seconds * 1000);
+        if (self.deadline.?.durationFromNow(io).raw.toMilliseconds() <= ms) return null;
+        self.used += 1;
+        return ms;
+    }
 };
 
 /// Per-model context window, output limit, and sampling parameters.
@@ -310,16 +341,26 @@ pub const Client = struct {
         return self.last_error_body_buf[0..self.last_error_body_len];
     }
 
-    /// Sends one Chat Completions request (streaming by default) and returns an
-    /// arena-owned `Completion`.
+    /// Requests one completion, retrying only explicit transient HTTP refusals.
+    /// The returned completion belongs to the arena.
     pub fn chat(
         self: *Client,
         arena: std.mem.Allocator,
         messages: []const Message,
         opts: ChatOptions,
     ) !Completion {
-        self.clearLastError();
+        var local_retry: Retry = .{};
+        const retry = opts.retry orelse &local_retry;
+        retry.begin(self.io, self.timeout_ms);
         const body = try buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body);
+        if (retry.rejected_size) |size| {
+            // JSON escaping, tool declarations and message framing all count.
+            // Do not clear the original provider error on a no-op compression.
+            const smaller = retry.context_overflow and body.len < size;
+            retry.context_overflow = false;
+            if (!smaller) return error.BackendError;
+        }
+        self.clearLastError();
         const trimmed_base = std.mem.trimEnd(u8, self.base_url, "/");
         const url = try std.fmt.allocPrint(arena, "{s}/chat/completions", .{trimmed_base});
 
@@ -339,18 +380,27 @@ pub const Client = struct {
         else
             "";
 
-        const fetched = executeWithTimeout(
-            arena,
-            self.io,
-            &http_client,
-            url,
-            body,
-            has_key,
-            auth,
-            opts,
-            messages,
-            self.timeout_ms,
-        );
+        const fetched = while (true) {
+            const deadline = retry.deadline.?;
+            if (deadline.durationFromNow(self.io).raw.nanoseconds <= 0)
+                break FetchOutcome{ .timed_out = true };
+            const result = executeWithTimeout(arena, self.io, &http_client, url, body, has_key, auth, opts, messages, deadline);
+            // Only non-2xx HTTP responses read before any stream parser runs
+            // can be retried. A broken stream or lost response is final.
+            if (result.err != null or result.timed_out or result.status < 400) break result;
+            switch (classifyFailure(arena, result.status, result.raw_error orelse "")) {
+                .terminal => break result,
+                .context => {
+                    retry.context_overflow = retry.rejected_size == null;
+                    retry.rejected_size = body.len;
+                    break result;
+                },
+                .transient => {
+                    const ms = retry.delay(self.io, result.retry_after) orelse break result;
+                    try self.io.sleep(.fromMilliseconds(ms), .awake);
+                },
+            }
+        };
 
         if (fetched.timed_out) {
             self.rememberBackendResponse(0, "backend request exceeded hard timeout");
@@ -387,8 +437,60 @@ pub const Client = struct {
     }
 };
 
+const Failure = enum { terminal, transient, context };
+
+fn accountError(text: []const u8) bool {
+    for ([_][]const u8{ "quota", "billing", "balance", "credit", "authentication", "unauthorized", "invalid_api_key", "permission_denied" }) |word| {
+        if (std.ascii.findIgnoreCase(text, word) != null) return true;
+    }
+    return false;
+}
+
+fn classifyFailure(arena: std.mem.Allocator, status: u16, raw: []const u8) Failure {
+    const fallback: Failure = switch (status) {
+        400, 413, 422 => .terminal,
+        429, 500, 502, 503, 504 => .transient,
+        else => return .terminal,
+    };
+    // Some gateways return plain text or wrap permanent account failures in 5xx.
+    if (accountError(raw)) return .terminal;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return fallback;
+    if (root != .object) return fallback;
+    const detail = root.object.get("error") orelse root;
+    if (detail != .object) return fallback;
+    for ([_][]const u8{ "message", "code", "type" }) |key| {
+        const field = detail.object.get(key) orelse continue;
+        if (field != .string) continue;
+        // Check decoded provider fields too, in case of JSON escapes.
+        if (accountError(field.string)) return .terminal;
+        // An oversized HTTP body or a quoted error in prose alone does not
+        // establish that the model context was exceeded.
+        if (!std.mem.eql(u8, key, "message") and std.mem.eql(u8, field.string, "context_length_exceeded"))
+            return if (fallback == .terminal) .context else .terminal;
+    }
+    return fallback;
+}
+
+fn retryAfter(head: std.http.Client.Response.Head) u32 {
+    var headers = head.iterateHeaders();
+    var seconds: u32 = 0;
+    while (headers.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "retry-after")) continue;
+        // Unsupported dates and malformed values must not cause an early retry.
+        if (header.value.len == 0) return std.math.maxInt(u32);
+        var value: u32 = 0;
+        for (header.value) |c| {
+            if (!std.ascii.isDigit(c) or value > 5) return std.math.maxInt(u32);
+            value = value * 10 + (c - '0');
+        }
+        seconds = @max(value, seconds);
+    }
+    return seconds;
+}
+
 const FetchOutcome = struct {
     status: u16 = 0,
+    retry_after: u32 = 0,
     completion: ?Completion = null,
     timed_out: bool = false,
     err: ?[]const u8 = null,
@@ -405,9 +507,8 @@ fn executeWithTimeout(
     auth: []const u8,
     opts: ChatOptions,
     history: []const Message,
-    timeout_ms: u64,
+    deadline: std.Io.Clock.Timestamp,
 ) FetchOutcome {
-    const effective_timeout_ms = proc.effectiveTimeoutMs(timeout_ms, default_timeout_ms);
     const Outcome = union(enum) { done: FetchOutcome, timed_out: void };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
@@ -415,7 +516,7 @@ fn executeWithTimeout(
     sel.concurrent(.done, doChatRequest, .{ arena, http_client, url, body, has_key, auth, opts, history }) catch |err| {
         return .{ .err = @errorName(err) };
     };
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, effective_timeout_ms }) catch |err| {
+    sel.concurrent(.timed_out, sleepDeadline, .{ io, deadline }) catch |err| {
         sel.cancelDiscard();
         return .{ .err = @errorName(err) };
     };
@@ -469,12 +570,15 @@ fn doChatRequest(
     else
         false;
 
+    // Header strings stop being valid once the body reader starts.
+    const after = if (status >= 400) retryAfter(response.head) else 0;
     var transfer_buf: [8192]u8 = undefined;
     const reader = response.reader(&transfer_buf);
 
     if (status < 200 or status >= 300) {
-        const err_body = reader.allocRemaining(arena, .limited(64 * 1024)) catch "";
-        return .{ .status = status, .raw_error = err_body };
+        const err_body = reader.allocRemaining(arena, .limited(64 * 1024)) catch |e|
+            return .{ .status = status, .err = @errorName(e) };
+        return .{ .status = status, .raw_error = err_body, .retry_after = after };
     }
 
     if (is_sse or opts.stream) {
@@ -515,12 +619,8 @@ fn doChatRequest(
     return .{ .status = status, .completion = comp };
 }
 
-fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
-    const d: std.Io.Clock.Duration = .{
-        .raw = std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)),
-        .clock = .awake,
-    };
-    d.sleep(io) catch {};
+fn sleepDeadline(io: std.Io, deadline: std.Io.Clock.Timestamp) void {
+    deadline.wait(io) catch {};
 }
 
 /// Builds a Chat Completions JSON request body.
@@ -1214,4 +1314,80 @@ test "parseNonStreaming extracts content and tool_calls" {
     try std.testing.expectEqualStrings("hello", comp.content);
     try std.testing.expectEqualStrings("ok", comp.reasoning);
     try std.testing.expectEqual(@as(usize, 0), comp.tool_calls.len);
+}
+
+test "request retries: distinguish model context, permanent and transient errors" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const context =
+        \\{"error":{"code":"context_length_exceeded","message":"too long"}}
+    ;
+    for ([_]u16{ 400, 413, 422 }) |status| {
+        try std.testing.expectEqual(Failure.context, classifyFailure(arena, status, context));
+        try std.testing.expectEqual(Failure.terminal, classifyFailure(arena, status,
+            \\{"error":{"message":"context_length_exceeded"}}
+        ));
+    }
+    try std.testing.expectEqual(Failure.context, classifyFailure(arena, 400,
+        \\{"error":{"type":"context_length_exceeded"}}
+    ));
+    for ([_]u16{ 0, 200, 401, 403, 404, 501 }) |status|
+        try std.testing.expectEqual(Failure.terminal, classifyFailure(arena, status, context));
+    for ([_]u16{ 429, 500, 502, 503, 504 }) |status| {
+        try std.testing.expectEqual(Failure.transient, classifyFailure(arena, status, "try again later"));
+        try std.testing.expectEqual(Failure.terminal, classifyFailure(arena, status,
+            \\{"error":{"code":"insufficient_quota"}}
+        ));
+        try std.testing.expectEqual(Failure.terminal, classifyFailure(arena, status,
+            \\{"error":{"code":"insufficient_\u0071uota"}}
+        ));
+        try std.testing.expectEqual(Failure.terminal, classifyFailure(arena, status, "Insufficient credits"));
+        try std.testing.expectEqual(Failure.terminal, classifyFailure(arena, status, "invalid_api_key"));
+    }
+}
+
+test "request retries: Retry-After, backoff and shared deadline are bounded" {
+    const io = std.testing.io;
+    const head = try std.http.Client.Response.Head.parse("HTTP/1.1 429 Busy\r\nrEtRy-aFtEr: 1\r\n\r\n");
+    const invalid = try std.http.Client.Response.Head.parse("HTTP/1.1 503 Busy\r\nRetry-After: 999999999999999\r\n\r\n");
+    const malformed = try std.http.Client.Response.Head.parse("HTTP/1.1 503 Busy\r\nRetry-After: +1\r\n\r\n");
+    var retry = Retry{ .max_retries = 100 };
+    retry.begin(io, 30000);
+    try std.testing.expect(retry.delay(io, retryAfter(invalid)) == null);
+    try std.testing.expect(retry.delay(io, retryAfter(malformed)) == null);
+    try std.testing.expect(retry.delay(io, 6) == null);
+    try std.testing.expectEqual(@as(u32, 1000), retry.delay(io, retryAfter(head)).?);
+    try std.testing.expectEqual(@as(u32, 400), retry.delay(io, 0).?);
+    try std.testing.expect(retry.delay(io, 0) == null);
+    var short: Retry = .{};
+    short.begin(io, 50);
+    short.begin(io, 30000);
+    try std.testing.expect(short.delay(io, 0) == null);
+    var disabled = Retry{ .max_retries = 0 };
+    disabled.begin(io, 30000);
+    try std.testing.expect(disabled.delay(io, 0) == null);
+}
+
+test "request retries: no larger JSON body or expired deadline is sent" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var client = Client.init(std.testing.io, "", "mock", "");
+    var retry = Retry{ .context_overflow = true };
+    const opts = ChatOptions{ .retry = &retry };
+    const original = [_]Message{.{ .role = .user, .content = "12345" }};
+    const escaped = [_]Message{.{ .role = .user, .content = "\x01" }};
+    const body = try buildRequestBody(arena, client.model, &original, opts, .{}, null);
+    for ([_][]const Message{ &original, &escaped }) |messages| {
+        client.rememberBackendResponse(400, "prior error");
+        retry.context_overflow = true;
+        retry.rejected_size = body.len;
+        try std.testing.expectError(error.BackendError, client.chat(arena, messages, opts));
+        try std.testing.expect(!retry.context_overflow);
+        try std.testing.expectEqualStrings("prior error", client.lastErrorBody());
+    }
+    retry = .{ .deadline = .now(std.testing.io, .awake) };
+    try std.testing.expectError(error.BackendError, client.chat(arena, &original, opts));
+    try std.testing.expectEqualStrings("backend request exceeded hard timeout", client.lastErrorBody());
 }
