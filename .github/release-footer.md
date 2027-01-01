@@ -12,13 +12,10 @@ macOS (Homebrew):
 brew install talkincode/tap/scoot
 ```
 
-Debian/Ubuntu (apt, amd64/arm64/armhf):
-
-```sh
-curl -fsSL https://talkincode.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/talkincode-apt-tap.gpg
-echo "deb [signed-by=/usr/share/keyrings/talkincode-apt-tap.gpg] https://talkincode.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/talkincode-apt-tap.list
-sudo apt update && sudo apt install scoot
-```
+On Debian and Ubuntu, use the Linux archive for your architecture. Choose
+`linux-amd64` for amd64, `linux-arm64` for arm64 or `linux-armv7` for armhf.
+Download the matching `.sha256` file and check it with `sha256sum -c` before
+extracting the archive.
 
 ### Build flavor
 
