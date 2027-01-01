@@ -32,7 +32,7 @@ RUN set -eu; \
     case "${TARGETARCH}${TARGETVARIANT:-}" in \
       amd64) target="x86_64-linux-musl"; cpu="" ;; \
       arm64) target="aarch64-linux-musl"; cpu="" ;; \
-      armv7) target="arm-linux-musleabihf"; cpu="cortex_a7" ;; \
+      armv7) target="thumb-linux-musleabihf"; cpu="cortex_a7" ;; \
       *) echo "unsupported Docker target platform: ${TARGETARCH}${TARGETVARIANT:-}" >&2; exit 1 ;; \
     esac; \
     set -- -Doptimize=ReleaseSmall "-Dtarget=${target}"; \

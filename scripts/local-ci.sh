@@ -95,10 +95,12 @@ step "CLI smoke (--version)"
 
 # Optional: cross-compile the release targets (CI release-smoke job).
 if [ "${LOCAL_CI_CROSS:-0}" = "1" ]; then
-  for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos; do
+  for target in x86_64-linux-musl aarch64-linux-musl thumb-linux-musleabihf aarch64-macos; do
     step "cross-compile ReleaseSmall ($target)"
-    "$ZIG" build -Doptimize=ReleaseSmall -Dtarget="$target"
-    if [[ "$target" == *-linux-musl ]]; then
+    args=(-Doptimize=ReleaseSmall -Dtarget="$target")
+    if [[ "$target" == thumb-linux-musleabihf ]]; then args+=(-Dcpu=cortex_a7); fi
+    "$ZIG" build "${args[@]}"
+    if [[ "$target" == *-linux-musl* ]]; then
       file zig-out/bin/scoot | grep -q "statically linked"
       size=$(wc -c < zig-out/bin/scoot)
       if [ "$size" -gt 1000000 ]; then

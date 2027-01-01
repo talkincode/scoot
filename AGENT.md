@@ -5,7 +5,7 @@ Concise map and guardrails for contributors and coding agents working on Scoot.
 ## Core Principles
 
 1. **Pragmatic local-first UX**: Scoot must be immediately pleasant to run in any terminal, SSH box, NAS, or container. Do not add speculative security bureaucracy that blocks ordinary workflows.
-2. **Hard binary budget**: Stripped `ReleaseSmall` pure-static Linux binaries (`x86_64-linux-musl` and `aarch64-linux-musl`) **must stay <= 1 MB (1,000,000 bytes)** with zero external runtime dependencies.
+2. **Hard binary budget**: Stripped `ReleaseSmall` pure-static Linux binaries (`x86_64-linux-musl`, `aarch64-linux-musl` and `thumb-linux-musleabihf` with `-Dcpu=cortex_a7`) **must stay <= 1 MB (1,000,000 bytes)** with zero external runtime dependencies.
 3. **Zig 0.17+ stdlib only**: Prefer Zig standard library primitives (`std.http.Client`, `std.crypto`, `std.posix`, `std.Io`) over heavy external dependencies.
 4. **Native OpenAI Chat Completions + Tool Calling**: Speak `/v1/chat/completions` with native `tools`/`tool_calls` and SSE streaming (`reasoning_content` + `content`).
 5. **Secrets stay out of plaintext config and logs**: Store credentials in the encrypted Vault (`src/vault.zig`) and reference by name (`vault:<name>` / `value_vault`); redact resolved values before writing audit logs or tool observations.

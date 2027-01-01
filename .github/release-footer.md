@@ -22,4 +22,4 @@ sudo apt update && sudo apt install scoot
 
 ### Build flavor
 
-All prebuilt archives are stripped **`ReleaseSmall`** pure-static single binaries under 1 MiB with zero runtime dependencies.
+All archives include a stripped `ReleaseSmall` binary. Linux builds are statically linked and limited to 1,000,000 bytes. macOS builds use the system libraries.
