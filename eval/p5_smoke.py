@@ -90,8 +90,11 @@ class BudgetTests(agent_smoke.LoopbackTest):
         p = subprocess.run(self.base + ["serve"], cwd=self.root, env=self.env, text=True,
                            capture_output=True, timeout=15, input=row * 2)
         self.assertEqual(p.returncode, 0, p.stderr)
-        usage, failure, second, success = map(json.loads, p.stdout.splitlines())
+        usage, failed, failure, second, done, success = map(json.loads, p.stdout.splitlines())
         self.assertEqual(usage, second)
+        self.assertEqual((failed["event"], failed["status"], failed["total"]), ("terminal", "error", 371))
+        self.assertEqual((done["event"], done["status"], done["total"]), ("terminal", "success", 371))
+        self.assertTrue(failed["usage_complete"] and done["usage_complete"])
         self.assertEqual((usage["event"], usage["total"], usage["cached"]), ("usage", 371, 123))
         self.assertEqual(failure, {"ok": False, "error": "TaskTokenBudgetExceeded"})
         self.assertTrue(success["ok"])

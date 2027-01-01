@@ -4,6 +4,8 @@ import argparse
 import http.client
 import json
 import os
+import random
+import re
 import subprocess
 import tempfile
 import threading
@@ -22,6 +24,7 @@ class Case:
     files: dict
     expected: str
     target: str = ""
+    turns: int = 8
 
     def accepts(self, cwd, reply):
         expected = self.files.copy()
@@ -29,7 +32,8 @@ class Case:
             expected[self.target] = self.expected
         elif reply.strip() != self.expected:
             return False
-        return {f.name: f.read_bytes() for f in cwd.iterdir()} == {
+        return {f.relative_to(cwd).as_posix(): f.read_bytes()
+                for f in cwd.rglob("*") if f.is_file()} == {
             name: data.encode() for name, data in expected.items()
         }
 
@@ -46,6 +50,31 @@ CASES = (
           "west.csv": "id,state\nA,ready\nC,ready\nB,hold\nD,ready\n"}, "A\nD\n", "ready.txt"),
 )
 PROFILES = ("full", "minimal")
+
+
+def extra_cases(trial):
+    # Generate fresh fixture names and answers for each trial. All models and
+    # experimental conditions in that trial see exactly the same input bytes.
+    rng = random.Random(trial)
+    source = f"source-{rng.randrange(100000)}.txt"
+    data = f"alpha-{rng.randrange(100000)}\nomega-{rng.randrange(100000)}" + ("\n" if trial % 2 == 0 else "")
+    key = rng.choice(("mint", "pine", "sage"))
+    routes = {k: f"r-{rng.randrange(100000)}" for k in ("mint", "pine", "sage")}
+    chain = [f"step-{n}.txt" for n in rng.sample(range(100000), 10)]
+    codes = [str(rng.randrange(100, 1000)) for _ in chain]
+    steps = {name: f"code={code}\nnext={nxt}\n"
+             for name, code, nxt in zip(chain, codes, chain[1:] + ["END"])}
+    return (
+        Case("copy", f"Copy {source} to copy.txt byte for byte, preserving the end of the file.",
+             {source: data}, data, "copy.txt"),
+        Case("cross", "Read input/active.txt. Find that key in config/routes.ini and write only "
+             "its value followed by a newline to out/route.txt.",
+             {"input/active.txt": key + "\n", "config/routes.ini": "".join(
+                 f"{k}={v}\n" for k, v in routes.items())}, routes[key] + "\n", "out/route.txt"),
+        Case("long", f"Start at {chain[0]}. Follow the next file links until END. Write the ten "
+             "codes in traversal order to codes.txt, one per line with a final newline.",
+             steps, "\n".join(codes) + "\n", "codes.txt", turns=16),
+    )
 
 
 def local_url(value):
@@ -74,6 +103,7 @@ def check_call(case, call):
         allowed = set(case.files) | ({case.target} if case.target else set())
         if name in ("grep", "glob"):
             allowed.add(".")
+            allowed |= {str(Path(f).parent) for f in allowed}
     else:
         raise ValueError("not a fixture tool")
     key = "root" if name == "glob" else "path"
@@ -85,6 +115,37 @@ def check_call(case, call):
     # Normalize only for counting repeats. Preserve the model's actual arguments.
     args[key] = path
     return name, json.dumps(args, sort_keys=True)
+
+
+def hide_feedback(messages):
+    # Call IDs may be reused in later batches. Never rewrite numbered file
+    # contents, another tool's result, the user's goal or budget feedback.
+    reads = set()
+    for msg in messages:
+        if msg["role"] == "assistant":
+            reads = {c["id"] for c in msg.get("tool_calls") or [] if c["function"]["name"] == "file_read"}
+        elif msg["role"] == "tool" and msg["tool_call_id"] in reads:
+            header, sep, rest = msg["content"].partition("\n")
+            header = re.sub(r" \[final newline=(?:yes|no)\]:$", ":", header)
+            msg["content"] = header + sep + rest
+
+
+def adapt_request(server, body):
+    if server.prompts is None and server.feedback == "visible":
+        return body
+    request = json.loads(body)
+    messages = request["messages"]
+    if server.prompts is not None:
+        # Observe both unmodified profiles first. Only the prompt is swapped.
+        # The binary still advertises and enforces its own selected tools.
+        system = messages[0]
+        actual = system["content"]
+        if system["role"] != "system" or actual != server.prompts.setdefault(server.profile, actual):
+            raise ValueError("unexpected system prompt")
+        system["content"] = server.prompts[server.prompt_profile]
+    if server.feedback == "hidden":
+        hide_feedback(messages)
+    return json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode()
 
 
 class Gate(BaseHTTPRequestHandler):
@@ -100,7 +161,7 @@ class Gate(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection(host, port, timeout=server.timeout)
         try:
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            conn.request("POST", path, body, {"Content-Type": "application/json"})
+            conn.request("POST", path, adapt_request(server, body), {"Content-Type": "application/json"})
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError("upstream failure")
@@ -134,19 +195,24 @@ class Gate(BaseHTTPRequestHandler):
 
 
 def coverage(usage):
-    # Missing fields default to zero in serve. Only count explicitly reported values.
+    # Only count explicitly reported, valid fields. A malformed nested value
+    # must not fall back to a conflicting cache hit count.
+    if not isinstance(usage, dict):
+        return set()
     prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
     completion = usage.get("completion_tokens", usage.get("output_tokens"))
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    details = usage.get("prompt_tokens_details", {})
+    cached = (details.get("cached_tokens", usage.get("prompt_cache_hit_tokens"))
+              if isinstance(details, dict) else None)
     total = usage.get("total_tokens")
     fields = set()
-    if type(prompt) is int and prompt >= 0:
+    if type(prompt) is int and 0 <= prompt < 2**64:
         fields.add("prompt")
         if type(cached) is int and 0 <= cached <= prompt:
             fields.add("cached")
-    if type(completion) is int and completion >= 0:
+    if type(completion) is int and 0 <= completion < 2**64:
         fields.add("completion")
-    if (type(total) is int and total > 0) or {"prompt", "completion"} <= fields:
+    if (type(total) is int and 0 < total < 2**64) or {"prompt", "completion"} <= fields:
         fields.add("total")
     return fields
 
@@ -156,6 +222,10 @@ def account(events, requests, fields, signatures):
     tools = [e["receipt"] for e in events if e.get("event") == "tool_result"]
     complete = requests > 0 and len(usage) == requests == len(fields)
     known = set.intersection(*fields) if complete else set()
+    if any(e.get("cached_known") is False for e in usage):
+        known.discard("cached")
+    if any(e.get("usage_complete") is False for e in events):
+        known.discard("total")
     prompt = sum(e["prompt"] for e in usage) if "prompt" in known else None
     cached = sum(e["cached"] for e in usage) if "cached" in known else None
     # Each event's total already includes earlier turns.
@@ -170,20 +240,24 @@ def account(events, requests, fields, signatures):
                 compactions=sum(e.get("event") == "compacted" for e in events))
 
 
-def attempt(binary, endpoint, timeout, model, profile, case, trial):
+def attempt(binary, endpoint, timeout, model, profile, case, trial, *,
+            prompt_profile=None, prompts=None, feedback="visible"):
     with tempfile.TemporaryDirectory(prefix="scoot-ab-") as tmp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Gate) as server:
         server.endpoint, server.timeout, server.case = endpoint, timeout, case
+        server.profile, server.prompt_profile = profile, prompt_profile or profile
+        server.prompts, server.feedback = prompts, feedback
         server.requests, server.failure, server.coverage, server.signatures = 0, None, [], []
         cwd, home = Path(tmp) / "work", Path(tmp) / "home"
         cwd.mkdir()
         home.mkdir()
         for name, text in case.files.items():
+            (cwd / name).parent.mkdir(parents=True, exist_ok=True)
             (cwd / name).write_bytes(text.encode())
         (home / "config.json").write_text(json.dumps({
             "backend": {"base_url": f"http://127.0.0.1:{server.server_port}/v1",
                         "model": model, "temperature": 0},
-            "skills": {"enabled": False}, "agent": {"max_turns": 8},
+            "skills": {"enabled": False}, "agent": {"max_turns": case.turns},
             "tools": {"policy": "guarded", "confine_writes": True, "block_internal_http": True},
         }))
         goal = case.goal + " Use only native file or search tools with relative paths. No shell or network."
@@ -217,17 +291,21 @@ def attempt(binary, endpoint, timeout, model, profile, case, trial):
         used_tool = metrics["operations"] > metrics["tool_errors"]
         if not failure and (not used_tool or not case.accepts(cwd, final["reply"])):
             failure = "acceptance"
-        return dict(model=model, profile=profile, case=case.name, trial=trial, passed=not failure,
+        return dict(model=model, profile=profile, prompt_profile=server.prompt_profile, feedback=feedback,
+                    case=case.name, trial=trial, passed=not failure,
                     failure=failure, seconds=round(elapsed, 4), **metrics)
 
 
 def summarize(rows):
     groups = {}
     for row in rows:
-        groups.setdefault((row["model"], row["profile"]), []).append(row)
-    for (model, profile), tasks in groups.items():
+        key = (row["model"], row["profile"], row.get("prompt_profile", row["profile"]),
+               row.get("feedback", "visible"))
+        groups.setdefault(key, []).append(row)
+    for (model, profile, prompt_profile, feedback), tasks in groups.items():
         passed = sum(r["passed"] for r in tasks)
-        result = dict(model=model, profile=profile, attempts=len(tasks), passed=passed,
+        result = dict(model=model, profile=profile, prompt_profile=prompt_profile, feedback=feedback,
+                      attempts=len(tasks), passed=passed,
                       pass_rate=passed / len(tasks))
         for key in ("seconds", "requests", "usage_events", "prompt", "completion", "total", "cached",
                     "uncached", "operations", "repeats", "tool_errors", "compactions"):
@@ -238,6 +316,21 @@ def summarize(rows):
         yield result
 
 
+def conditions(prompts, feedback, order):
+    # First capture both native prompts. Reverse the order of the matched
+    # and swapped pairs on alternate cases once both prompts are available.
+    a, b = PROFILES if order % 2 else PROFILES[::-1]
+    pairs = [(a, a), (b, b)]
+    if prompts is not None:
+        pairs += [(a, b), (b, a)]
+        if len(prompts) == 2 and order % 2 == 0:
+            pairs = pairs[2:] + pairs[:2]
+    modes = ("visible", "hidden") if feedback == "both" else (feedback,)
+    for profile, prompt in pairs:
+        for mode in modes if order % 2 else reversed(modes):
+            yield profile, prompt, mode
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--bin", type=Path, default=Path("zig-out/bin/scoot"))
@@ -245,16 +338,27 @@ def main():
     cli.add_argument("--model", action="append", required=True, help="repeat to compare models")
     cli.add_argument("--timeout", type=int, default=150, help="wall seconds per attempt")
     cli.add_argument("--trials", type=int, default=1)
+    cli.add_argument("--matrix", action="store_true",
+                     help="cross both system prompts with both tool profiles and include three more cases")
+    cli.add_argument("--feedback", choices=("visible", "hidden", "both"), default="visible",
+                     help="show or hide the final newline marker in file_read results, or run both")
+    cli.add_argument("--case", action="append", choices=[c.name for c in CASES + extra_cases(1)],
+                     help="run only these fixtures, repeatable")
     args = cli.parse_args()
     if args.trials < 1 or args.timeout < 1:
         cli.error("trials and timeout must be positive")
     rows = []
     for model in args.model:
+        prompts = {} if args.matrix else None
         for trial in range(1, args.trials + 1):
-            for i, case in enumerate(CASES):
-                for profile in PROFILES if (i + trial) % 2 else reversed(PROFILES):
-                    rows.append(attempt(args.bin.resolve(), args.base_url, args.timeout,
-                                        model, profile, case, trial))
+            cases = CASES + extra_cases(trial) if args.matrix or args.case else CASES
+            for i, case in enumerate(cases):
+                if args.case and case.name not in args.case:
+                    continue
+                for profile, prompt, mode in conditions(prompts, args.feedback, i + trial):
+                    rows.append(attempt(args.bin.resolve(), args.base_url, args.timeout, model,
+                                        profile, case, trial, prompt_profile=prompt,
+                                        prompts=prompts, feedback=mode))
     print(json.dumps(dict(tasks=rows, summary=list(summarize(rows))), indent=2))
 
 

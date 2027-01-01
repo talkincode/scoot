@@ -18,7 +18,7 @@ No Node, no Python, no runtime dependencies — copy a single static binary to y
 - **Native OpenAI Chat Completions + Tool Calling + SSE Streaming** (`/v1/chat/completions`), supporting multi-tool turns and reasoning models.
 - **Persistent MCP client**. Readonly runs never start MCP processes or make MCP requests. Other runs reuse stdio processes or HTTP sessions. For larger server sets, the model sees server names first and connects through `mcp_search` on demand.
 - **Encrypted Secret Vault**: stores API keys and tokens in `~/.scoot/vault.enc` (`XChaCha20-Poly1305` AEAD; machine-local `0600` keyfile by default, or PBKDF2-HMAC-SHA256 when `SCOOT_VAULT_PASSPHRASE` is set). Create secrets via hidden TTY input (`scoot vault set <name>`), stdin pipe, or TUI masked editor (`/vault set <name>`), and reference them by name (`vault:<name>` / `value_vault`) in `config.toml`, MCP servers, and `http_request` headers/URLs/body.
-- **Pragmatic Built-in Tools**: `bash`, `file_read` (1-based line numbers), `file_write` (auto `mkdir -p`), `file_edit`, `grep` (recursive directory & file search), `glob`, `outline`, `http_request`, `skill` (`~/.agents/skills` & `.agents/skills` enabled by default), and `recall`.
+- **Pragmatic Built-in Tools**: `bash`, `file_read` (1-based lines with `[final newline=yes]` or `[final newline=no]` when the window includes the last line), `file_write` (auto `mkdir -p`), `file_edit`, `grep` (recursive directory & file search), `glob`, `outline`, `http_request`, `skill` (`~/.agents/skills` & `.agents/skills` enabled by default), and `recall`.
 
 ## Quick Start
 
@@ -53,6 +53,8 @@ For one-shot prompts, exit status `3` with `SessionSaveFailed` on stderr means t
 
 Run `scoot session fork <id>` offline to copy a completed conversation. Use the printed ID with `scoot --resume <new-id>`, or enter `/fork` in the TUI to branch and switch immediately. The new session keeps the full transcript and belongs to the current physical directory. The source stays unchanged. Output caches and session approvals stay behind. Resolve pending tool receipts first. Forking does not copy or roll back workspace files or undo external requests.
 
+Each tool batch requires one receipt per call in dispatch order with matching IDs. Missing, duplicate, orphaned or mismatched receipts exclude the transcript from listings and `-c`. Explicit show, resume, recover and fork requests fail with `InvalidSessionLog` without rewriting the original or replaying tools. Later batches may reuse IDs.
+
 ## Long tasks and interrupted answers
 
 Two optional limits under `[agent]` reset on each user request, even when continuing a session. Each defaults to `0` (disabled).
@@ -67,6 +69,8 @@ On an explicit `context_length_exceeded` error, Scoot compacts the active view a
 Temporary HTTP 429, 500, 502, 503 and 504 responses can trigger up to two retries with 200 and 400 ms backoff. Integer `Retry-After` seconds can extend the wait. Scoot returns the error if the value exceeds five seconds, is unsupported or cannot fit the remaining time. Compaction, delays and retries share one `backend.timeout_ms` deadline. Authentication failures, exhausted quota, generic HTTP 413 and interrupted streams do not trigger retries. Only the current model request is retried. Tools never replay.
 
 Scoot ignores SSE `data: null` keepalives and matches tool fragments by call ID, using `index` only when the match is unambiguous. An ambiguous fragment rejects the whole batch before any call runs.
+
+SSE accepts multiline `data:` events with up to 8 MiB of data per event. If the gateway explicitly rejects `stream_options` with HTTP 400 or 422 on the first turn before any output or tools, Scoot retries once without that parameter under the original deadline. Subsequent turns of this task keep that mode. With `max_total_tokens` enabled, the fallback uses non-streaming JSON and still stops if usage cannot be reconciled.
 
 Use one candidate per request. Omit `n` from `extra_body` or set it to the integer `1`. The choice index may be absent or the integer `0`. A single choice can still call multiple tools. JSON replies require a valid `finish_reason`, including when a streaming request receives JSON. A non-null top-level `error`, extra choices or choice data after a finish reason prevent tool execution. SSE still accepts a final `[DONE]` alone and usage trailers with empty `choices`. Text already streamed before an error stays visible.
 
@@ -109,7 +113,11 @@ All `tools/list` pages for a server share one `tools.timeout_ms` deadline. Each 
 
 ### Optional progress events
 
-For a local client using `scoot serve`, send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to receive newline-delimited `usage`, `compacted` and `tool_result` events before the usual final response. The events contain counts and tool receipts only. They omit arguments, tool output and model text. Omit `events` for one response per request.
+Send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to `scoot serve` for newline-delimited progress before the usual final response. Omit `events` for one response per request. Progress rows contain metadata only and omit prompts, model text, tool arguments and output.
+
+- `retry` reports a `reason` and the scheduled `wait_ms`. The stream also includes `compacted` and `tool_result` events when applicable.
+- On `usage` rows, `prompt`, `completion` and `cached` describe the current turn. Only use `cached` when `cached_known` is true. An explicit `prompt_tokens_details.cached_tokens` takes precedence, including zero. If absent, Scoot recognizes `prompt_cache_hit_tokens`. Missing, invalid or excessive counts are unknown.
+- `terminal` reports `status` (`success` or `error`), `total`, `usage_complete` and task-wide `cached_known`. The cumulative `total` on either event counts observed tokens and is complete only when `usage_complete` is true. The usual reply or error follows on the next line.
 
 ## Multi-Model Profiles
 

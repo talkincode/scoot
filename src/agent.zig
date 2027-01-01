@@ -69,9 +69,21 @@ pub const Event = union(enum) {
     compacted: struct { turn: u32, used_bytes: usize },
 };
 
+/// Additional request metadata is opt-in so existing exhaustive Event
+/// handlers do not need to consume transport or persistence notifications.
+pub const RunEvent = union(enum) {
+    retry: struct { turn: u32, notice: llm.RetryNotice },
+    terminal: struct { failed: bool, usage: llm.Usage },
+};
+
 pub const EventSink = struct {
     ctx: *anyopaque,
     emitFn: *const fn (*anyopaque, Event) void,
+    runFn: ?*const fn (*anyopaque, RunEvent) void = null,
+
+    pub fn emitRun(self: *const EventSink, ev: RunEvent) void {
+        if (self.runFn) |emit_fn| emit_fn(self.ctx, ev);
+    }
 
     pub fn emit(self: *const EventSink, ev: Event) void {
         self.emitFn(self.ctx, ev);
@@ -245,7 +257,8 @@ const Progress = struct {
         if (self.history_limit != 0) try w.print("/{d}", .{self.history_limit});
         try w.print("B tools~{d}B", .{self.schema_bytes});
         if (ag.context_window) |cw| try w.print(" context~{d}/{d}tok", .{ (used + 2) / 3 + self.schema_tokens, cw });
-        if (ag.usage.has_usage) try w.print(" last_input={d} total={d} cached={d}", .{ ag.last_turn_prompt_tokens, ag.usage.total_tokens, ag.usage.cached_tokens });
+        var cached: [20]u8 = undefined;
+        if (ag.usage.has_usage) try w.print(" last_input={d} total={d} cached={s}", .{ ag.last_turn_prompt_tokens, ag.usage.total_tokens, ag.usage.cacheLabel(&cached) });
         try w.print(" elapsed={d}ms archive={d}", .{ elapsed, sess.archiveItems().len });
         if (ag.max_total_tokens != 0) try w.print(" task_tokens={d}/{d}", .{ self.spent, ag.max_total_tokens });
         if (ag.task_timeout_ms != 0) try w.print(" task_timeout_ms={d}", .{ag.task_timeout_ms});
@@ -429,6 +442,7 @@ pub const Agent = struct {
         var partial: std.ArrayList(u8) = .empty;
         defer partial.deinit(backing);
         var retries: u32 = 0;
+        var omit_stream_options = false;
         var turn: u32 = 0;
         while (turn < self.max_turns) : (turn += 1) {
             var arena_state = std.heap.ArenaAllocator.init(backing);
@@ -440,10 +454,14 @@ pub const Agent = struct {
             try self.prepareContext(backing, sess, &progress, tool_defs, partial.items.len);
             if (partial.items.len == 0) self.emitEvent(.{ .thinking = .{ .turn = turn + 1 } });
 
-            var stream_bridge = StreamBridge{ .agent = self };
+            var stream_bridge = StreamBridge{ .agent = self, .turn = progress.turn };
             // Both attempts stay inside this completion. No agent restart, tool
             // dispatch or journal mutation occurs between model requests.
-            var retry = llm.Retry{ .max_retries = self.max_retries, .deadline = progress.deadline };
+            var retry = llm.Retry{
+                .max_retries = self.max_retries,
+                .deadline = progress.deadline,
+                .stream_options = if (omit_stream_options) .omit else if (turn == 0) .probe else .keep,
+            };
             const opts = llm.ChatOptions{
                 .retry = &retry,
                 .remaining_tokens = if (self.max_total_tokens != 0) self.max_total_tokens - progress.spent else null,
@@ -453,6 +471,7 @@ pub const Agent = struct {
                     .ctx = &stream_bridge,
                     .on_reasoning = StreamBridge.onReasoning,
                     .on_content = StreamBridge.onContent,
+                    .on_retry = StreamBridge.onRetry,
                 } else null,
             };
             var shrunk = false;
@@ -460,6 +479,12 @@ pub const Agent = struct {
                 const request = try progress.messages(arena, self, sess, partial.items);
                 try progress.checkTime(self.io);
                 break self.complete_fn(self.complete_ctx, arena, request, opts) catch |err| {
+                    // A failed final attempt has no reliable usage. A retry
+                    // that continues this same turn is not a completion.
+                    errdefer {
+                        self.usage.partial = true;
+                        self.usage.cached_known = false;
+                    }
                     if (err == error.BackendError) try progress.checkTime(self.io);
                     cancelled = err == error.Cancelled;
                     if (err != error.BackendError or !retry.context_overflow or shrunk or stream_bridge.emitted) return err;
@@ -470,8 +495,9 @@ pub const Agent = struct {
                 };
             };
 
+            omit_stream_options = retry.stream_options == .omit;
+            self.usage.add(completion.usage);
             if (completion.usage.has_usage) {
-                self.usage.add(completion.usage);
                 self.last_turn_prompt_tokens = completion.usage.prompt_tokens;
                 self.emitEvent(.{ .usage = .{
                     .turn = turn + 1,
@@ -479,11 +505,12 @@ pub const Agent = struct {
                     .total_usage = self.usage,
                 } });
                 if (self.audit) |lg| {
-                    var ub: [160]u8 = undefined;
+                    var ub: [192]u8 = undefined;
+                    var cached: [20]u8 = undefined;
                     const umsg = std.fmt.bufPrint(
                         &ub,
-                        "usage turn={d} prompt={d} completion={d} total={d} cached={d} reasoning={d}",
-                        .{ turn + 1, completion.usage.prompt_tokens, completion.usage.completion_tokens, completion.usage.total_tokens, completion.usage.cached_tokens, completion.usage.reasoning_tokens },
+                        "usage turn={d} prompt={d} completion={d} total={d} cached={s} reasoning={d}",
+                        .{ turn + 1, completion.usage.prompt_tokens, completion.usage.completion_tokens, completion.usage.total_tokens, completion.usage.cacheLabel(&cached), completion.usage.reasoning_tokens },
                     ) catch "usage";
                     lg.log(.observation, umsg) catch {};
                 }
@@ -518,6 +545,7 @@ pub const Agent = struct {
                     if (retries == 2 or progress.turn == self.max_turns)
                         return if (cut or partial.items.len > 0) error.IncompleteReply else error.EmptyReply;
                     retries += 1;
+                    stream_bridge.retry(.{ .reason = if (cut) .length else .blank });
                     if (cut and !blank) try partial.appendSlice(backing, completion.content);
                     continue;
                 }
@@ -952,7 +980,17 @@ pub const Agent = struct {
 
 const StreamBridge = struct {
     agent: *Agent,
+    turn: u32,
     emitted: bool = false,
+
+    fn onRetry(ctx: *anyopaque, notice: llm.RetryNotice) void {
+        const self: *StreamBridge = @ptrCast(@alignCast(ctx));
+        self.retry(notice);
+    }
+
+    fn retry(self: *StreamBridge, notice: llm.RetryNotice) void {
+        if (self.agent.events) |sink| sink.emitRun(.{ .retry = .{ .turn = self.turn, .notice = notice } });
+    }
 
     fn onReasoning(ctx: *anyopaque, chunk: []const u8) void {
         const self: *StreamBridge = @ptrCast(@alignCast(ctx));
@@ -985,7 +1023,9 @@ fn formatFileRead(arena: std.mem.Allocator, io: std.Io, args: FileReadArgs) ![]c
 
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
-    try w.print("{s} (lines {d}-{d} of {d}):\n", .{ args.path, win.start_line, win.end_line, win.total_lines });
+    try w.print("{s} (lines {d}-{d} of {d})", .{ args.path, win.start_line, win.end_line, win.total_lines });
+    if (win.final_newline) |lf| try w.writeAll(if (lf) " [final newline=yes]" else " [final newline=no]");
+    try w.writeAll(":\n");
     var ln = win.start_line;
     var it = std.mem.splitScalar(u8, win.text, '\n');
     while (it.next()) |line| : (ln += 1) {

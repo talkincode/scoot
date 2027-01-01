@@ -68,6 +68,90 @@ class ProfileTest(agent_smoke.LoopbackTest):
             self.assertEqual(result["operations"], 0)
             self.assertEqual(result["uncached"], 198)
 
+    def test_matrix_uses_actual_prompts_and_tools_across_turns(self):
+        copy = ab.extra_cases(1)[0]
+        source = next(iter(copy.files))
+        self.model.script = [
+            batch(call("file_read", path=source)),
+            batch(call("file_write", path=copy.target, content=copy.expected)), answer("done"),
+        ] * 8
+        report = subprocess.check_output([
+            sys.executable, ab.__file__, "--bin", BINARY, "--base-url", self.base_url, "--model", "mock",
+            "--matrix", "--feedback", "both", "--case", "copy", "--timeout", "5"], timeout=48)
+        self.assertNotIn(source.encode(), report)
+        parsed = json.loads(report)
+        rows = parsed["tasks"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(parsed["summary"]), 8)
+        self.assertEqual({(r["profile"], r["prompt_profile"], r["feedback"]) for r in rows},
+                         {(t, p, f) for t in ab.PROFILES for p in ab.PROFILES for f in ("visible", "hidden")})
+        self.assertTrue(all(r["passed"] for r in rows), rows)
+        self.assertEqual(len(self.model.requests), 24)
+        prompts, tools = {}, {}
+        for i, row in enumerate(rows):
+            if row["profile"] == row["prompt_profile"]:
+                req = self.model.requests[3 * i]
+                prompts[row["profile"]] = req["messages"][0]
+                tools[row["profile"]] = req["tools"]
+        self.assertNotEqual(prompts["full"], prompts["minimal"])
+        self.assertNotEqual(tools["full"], tools["minimal"])
+        for i, req in enumerate(self.model.requests):
+            row = rows[i // 3]
+            self.assertEqual(req["messages"][0], prompts[row["prompt_profile"]])
+            self.assertEqual(req["tools"], tools[row["profile"]])
+            if i % 3:
+                read = agent_smoke.results(req)[0]
+                self.assertIn(copy.expected.splitlines()[0], read)
+                self.assertEqual("[final newline=no]" in read, row["feedback"] == "visible")
+
+    def test_hidden_feedback_preserves_content_and_handles_reused_ids(self):
+        header = "x (lines 1-1 of 1) [final newline=yes]:\n"
+        body = "1: [final newline=yes]:\n"
+        read = batch(call("file_read", path="x"))[0]
+        write = batch(call("file_write", path="x", content=""))[0]
+        result = dict(role="tool", content=header + body, tool_call_id="c0")
+        history = [read, result.copy(), write, result.copy()]
+        ab.hide_feedback(history)
+        self.assertEqual(history[1]["content"], "x (lines 1-1 of 1):\n" + body)
+        self.assertEqual(history[3], result)
+
+    def test_fresh_files_cross_directory_and_long_chain(self):
+        copy, cross, chain = ab.extra_cases(1)
+        self.assertEqual(ab.extra_cases(1), (copy, cross, chain))
+        self.assertNotEqual(copy.files, ab.extra_cases(2)[0].files)
+        self.assertFalse(copy.expected.endswith("\n"))
+        self.assertTrue(ab.extra_cases(2)[0].expected.endswith("\n"))
+        for case in (cross, chain):
+            self.model.script = [batch(call("file_read", path=name)) for name in case.files] + [
+                batch(call("file_write", path=case.target, content=case.expected)), answer("done")]
+            result = ab.attempt(BINARY, ab.local_url(self.base_url), 5, "mock", "minimal", case, 1)
+            self.assertTrue(result["passed"], result)
+            self.assertEqual(result["operations"], len(case.files) + 1)
+        self.model.script = [batch(call("file_write", path=copy.target, content=copy.expected + "\n")),
+                             answer("done")]
+        self.assertEqual(ab.attempt(BINARY, ab.local_url(self.base_url), 5, "mock", "full", copy, 1)
+                         ["failure"], "acceptance")
+        self.model.script = [batch(call("file_write", path="out/../bad", content="wrong"))]
+        self.assertEqual(ab.attempt(BINARY, ab.local_url(self.base_url), 5, "mock", "full", cross, 1)
+                         ["failure"], "blocked")
+
+    def test_cache_alias_and_explicit_unknowns(self):
+        base = dict(prompt_tokens=100, completion_tokens=10, prompt_cache_hit_tokens=90)
+        event = dict(event="usage", prompt=100, completion=10, cached=90, total=110, cached_known=True)
+        self.assertEqual(ab.account([event], 1, [ab.coverage(base)], [])["uncached"], 10)
+        zero = dict(base, prompt_tokens_details={"cached_tokens": 0}, prompt_cache_hit_tokens=999)
+        self.assertEqual(ab.account([dict(event, cached=0)], 1, [ab.coverage(zero)], [])["uncached"], 100)
+        for bad in (-1, None, True, 101, 1.5, "1"):
+            self.assertNotIn("cached", ab.coverage(dict(base, prompt_tokens_details={"cached_tokens": bad})))
+            self.assertNotIn("cached", ab.coverage(dict(base, prompt_cache_hit_tokens=bad)))
+        self.assertNotIn("cached", ab.coverage({"prompt_cache_hit_tokens": 0}))
+        self.assertNotIn("cached", ab.coverage(dict(base, prompt_tokens_details=[])))
+        events = [dict(event, cached_known=False), dict(event="terminal", usage_complete=False)]
+        row = ab.account(events, 1, [ab.coverage(base)], [])
+        self.assertIsNone(row["uncached"])
+        self.assertIsNone(row["total"])
+        self.assertEqual(row["observed_total"], 110)
+
     def test_missing_usage_in_one_of_two_responses(self):
         original = self.handler.do_POST
 

@@ -282,7 +282,7 @@ pub const Session = struct {
         if (!isSafeSessionId(self.id)) return error.InvalidSessionId;
         try self.beginTurn(io, sessions_dir);
         defer self.turn.release();
-        if (history.len == 0 or !isFinalReply(history[history.len - 1])) return error.InvalidSessionLog;
+        try Transcript.validate(history);
         var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrint(&pathbuf, "{s}/{s}.jsonl", .{ sessions_dir, self.id });
         const cwd = std.Io.Dir.cwd();
@@ -341,9 +341,38 @@ pub fn fork(arena: std.mem.Allocator, io: Io, dir: []const u8, state_dir: []cons
     return .{ .id = branch.id, .messages = saved.messages, .cwd = branch.origin, .version = branch.version.? };
 }
 
-fn isFinalReply(msg: llm.Message) bool {
-    return msg.role == .assistant and msg.tool_calls.len == 0;
-}
+// Scoot records one result per call in dispatch order. Compaction and
+// context replay rely on that order. A later batch may reuse the same IDs.
+const Transcript = struct {
+    pending: []const llm.ToolCall = &.{},
+    complete: bool = false,
+
+    fn accept(self: *Transcript, msg: llm.Message) !void {
+        self.complete = msg.role == .assistant and msg.tool_calls.len == 0;
+        if (self.pending.len > 0) {
+            const id = msg.tool_call_id orelse return error.InvalidSessionLog;
+            if (msg.role != .tool or msg.tool_calls.len != 0 or !std.mem.eql(u8, id, self.pending[0].id))
+                return error.InvalidSessionLog;
+            self.pending = self.pending[1..];
+            return;
+        }
+        if (msg.role == .tool or msg.tool_call_id != null) return error.InvalidSessionLog;
+        const calls = msg.tool_calls;
+        if (calls.len == 0) return;
+        if (msg.role != .assistant or calls.len > llm.max_tool_calls) return error.InvalidSessionLog;
+        for (calls, 0..) |call, i| {
+            if (call.id.len == 0 or call.name.len == 0 or llm.hasCallId(calls[0..i], call.id))
+                return error.InvalidSessionLog;
+        }
+        self.pending = calls;
+    }
+
+    fn validate(messages: []const llm.Message) !void {
+        var check: Transcript = .{};
+        for (messages) |msg| try check.accept(msg);
+        if (!check.complete) return error.InvalidSessionLog;
+    }
+};
 
 fn freeArchivedMessages(gpa: std.mem.Allocator, items: []const llm.Message) void {
     for (items) |m| {
@@ -440,7 +469,7 @@ pub fn loadById(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8, 
         try messages.append(arena, try parseMessageLine(arena, line, if (messages.items.len == 0) &origin else null));
     }
 
-    if (messages.items.len == 0 or !isFinalReply(messages.items[messages.items.len - 1])) return error.InvalidSessionLog;
+    try Transcript.validate(messages.items);
     return .{
         .id = try arena.dupe(u8, id),
         .messages = messages.items,
@@ -494,29 +523,34 @@ fn summarizeFile(arena: std.mem.Allocator, io: Io, path: []const u8, id: []const
     var fr = file.reader(io, buf);
 
     if (st.size > max_session_jsonl_bytes) return error.SessionTooLarge;
-    var complete = false;
+    var check: Transcript = .{};
+    // Keep the parsed call row alive while checking each receipt. Bound
+    // temporary storage to one call row and one result even for long batches.
+    var receipt = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer receipt.deinit();
+    defer _ = scratch.reset(.{ .retain_with_limit = buf.len });
     var count: usize = 0;
     var origin: ?[]const u8 = null;
     var first_user_summary: []const u8 = "";
     while (true) {
-        // Release spill storage even for an interrupted or malformed long row.
-        defer _ = scratch.reset(.{ .retain_with_limit = buf.len });
-        const raw_line = try readJsonLine(&fr.interface, scratch.allocator(), @intCast(st.size)) orelse break;
+        const row = if (check.pending.len == 0) scratch else &receipt;
+        _ = row.reset(.{ .retain_with_limit = buf.len });
+        const raw_line = try readJsonLine(&fr.interface, row.allocator(), @intCast(st.size)) orelse break;
         if (fr.logicalPos() > max_session_jsonl_bytes) return error.SessionTooLarge;
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len == 0) continue;
-        const msg = try parseMessageLine(scratch.allocator(), line, if (count == 0) &origin else null);
+        const msg = try parseMessageLine(row.allocator(), line, if (count == 0) &origin else null);
+        try check.accept(msg);
         // The parsed string may borrow from the reader's refillable buffer.
         if (count == 0) {
             if (origin) |path_value| origin = try arena.dupe(u8, path_value);
         }
         count += 1;
-        complete = isFinalReply(msg);
         if (first_user_summary.len == 0 and msg.role == .user) {
             first_user_summary = try summarizeContent(arena, msg.content);
         }
     }
-    if (!complete) return error.InvalidSessionLog;
+    if (!check.complete) return error.InvalidSessionLog;
     return .{
         .id = try arena.dupe(u8, id),
         .mtime_ms = st.mtime.toMilliseconds(),
@@ -546,6 +580,7 @@ fn parseMessageLine(arena: std.mem.Allocator, line: []const u8, origin: ?*?[]con
     if (origin) |dir| dir.* = parsed.cwd;
     const role = std.meta.stringToEnum(llm.Role, parsed.role) orelse return error.InvalidSessionLog;
     var calls: []llm.ToolCall = &.{};
+    if (parsed.tool_calls.len > llm.max_tool_calls) return error.InvalidSessionLog;
     if (parsed.tool_calls.len > 0) {
         calls = try arena.alloc(llm.ToolCall, parsed.tool_calls.len);
         for (parsed.tool_calls, 0..) |rc, i| {
@@ -647,6 +682,31 @@ test "session: round-trips tool_calls and tool_call_id through JSONL" {
     try std.testing.expectEqualStrings("call_1", loaded.messages[2].tool_call_id.?);
 }
 
+test "session: validate ordered tool receipts within each batch" {
+    const a: llm.ToolCall = .{ .name = "file_read", .arguments = "{}", .id = "a" };
+    const b: llm.ToolCall = .{ .name = "file_read", .arguments = "{}", .id = "b" };
+    const batch: llm.Message = .{ .role = .assistant, .content = "", .tool_calls = &.{ a, b } };
+    const first: llm.Message = .{ .role = .tool, .content = "error", .tool_call_id = "a" };
+    const second: llm.Message = .{ .role = .tool, .content = "", .tool_call_id = "b" };
+    const answer: llm.Message = .{ .role = .assistant, .content = "done" };
+    try Transcript.validate(&.{ batch, first, second, batch, first, second, answer });
+
+    const invalid = [_][]const llm.Message{
+        &.{ batch, answer },
+        &.{ batch, first, answer },
+        &.{ batch, first, first, answer },
+        &.{ batch, second, first, answer },
+        &.{ batch, first, second, first, answer },
+        &.{ first, answer },
+        &.{ batch, .{ .role = .tool, .content = "" }, second, answer },
+        &.{ batch, first, .{ .role = .user, .content = "", .tool_call_id = "b" }, answer },
+        &.{.{ .role = .assistant, .content = "done", .tool_call_id = "a" }},
+        &.{ .{ .role = .user, .content = "", .tool_calls = &.{a} }, first, answer },
+        &.{ .{ .role = .assistant, .content = "", .tool_calls = &.{ a, a } }, first, first, answer },
+    };
+    for (invalid) |rows| try std.testing.expectError(error.InvalidSessionLog, Transcript.validate(rows));
+}
+
 test "session: ignore empty, torn, and tool-only tails when choosing a session" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -698,16 +758,22 @@ test "session: list and continue support long tool arguments and replies without
     defer sess.deinit(a);
     try sess.append(a, .user, "query");
     const args = try std.fmt.allocPrint(a, "{{\"path\":\"f\",\"content\":\"{s}\"}}", .{large});
-    try sess.appendAssistantToolCalls(a, "", &.{.{ .id = "tc", .name = "file_write", .arguments = args }});
-    try sess.appendToolResult(a, "tc", "ok");
+    // The first result refills the reader before we validate the second ID.
+    try sess.appendAssistantToolCalls(a, "", &.{
+        .{ .id = "read", .name = "file_read", .arguments = "{}" },
+        .{ .id = "写入", .name = "file_write", .arguments = args },
+    });
+    try sess.appendToolResult(a, "read", large);
+    try sess.appendToolResult(a, "写入", "ok");
     try sess.append(a, .assistant, large);
     try sess.persist(io, dir);
     const stored = try loadById(a, io, dir, sess.id);
-    try std.testing.expectEqualStrings(args, stored.messages[1].tool_calls[0].arguments);
-    try std.testing.expectEqualStrings(large, stored.messages[3].content);
+    try std.testing.expectEqualStrings(args, stored.messages[1].tool_calls[1].arguments);
+    try std.testing.expectEqualStrings(large, stored.messages[2].content);
+    try std.testing.expectEqualStrings(large, stored.messages[4].content);
     const entries = try list(a, io, dir);
     try std.testing.expectEqual(1, entries.len);
-    try std.testing.expectEqual(4, entries[0].message_count);
+    try std.testing.expectEqual(5, entries[0].message_count);
     try std.testing.expectEqualStrings("query", entries[0].first_user_summary);
     try std.testing.expectEqualStrings(sess.id, (try latestSessionId(a, io, dir)).?);
 

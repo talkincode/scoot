@@ -31,6 +31,8 @@ pub const LineWindow = struct {
     total_lines: usize,
     start_line: usize,
     end_line: usize,
+    // Only a window reaching EOF can report the original final LF.
+    final_newline: ?bool = null,
 };
 
 /// Reads a file line window starting at 1-based `offset`, for at most `limit`
@@ -61,7 +63,7 @@ pub fn readLineRange(
     if (start0 >= total) return .{ .text = "", .total_lines = total, .start_line = 0, .end_line = 0 };
 
     const want = limit orelse (total - start0);
-    const end0 = @min(start0 + want, total); // 0-based exclusive upper bound.
+    const end0 = @min(start0 +| want, total); // 0-based exclusive upper bound.
 
     var buf: std.ArrayList(u8) = .empty;
     for (lines.items[start0..end0], 0..) |ln, i| {
@@ -73,6 +75,7 @@ pub fn readLineRange(
         .total_lines = total,
         .start_line = start0 + 1,
         .end_line = end0,
+        .final_newline = if (end0 == total) src[src.len - 1] == '\n' else null,
     };
 }
 
@@ -179,6 +182,7 @@ test "readLineRange:line window, out-of-bounds, limit truncation, and no trailin
 
     // Middle window [2,4].
     const w = try readLineRange(arena, io, path, default_read_limit, 2, 2);
+    try std.testing.expectEqual(@as(?bool, null), w.final_newline);
     try std.testing.expectEqual(@as(usize, 5), w.total_lines);
     try std.testing.expectEqual(@as(usize, 2), w.start_line);
     try std.testing.expectEqual(@as(usize, 3), w.end_line);
@@ -186,18 +190,21 @@ test "readLineRange:line window, out-of-bounds, limit truncation, and no trailin
 
     // offset=1, limit=null -> read through EOF.
     const all = try readLineRange(arena, io, path, default_read_limit, 1, null);
+    try std.testing.expectEqual(@as(?bool, true), all.final_newline);
     try std.testing.expectEqual(@as(usize, 1), all.start_line);
     try std.testing.expectEqual(@as(usize, 5), all.end_line);
     try std.testing.expectEqualStrings("l1\nl2\nl3\nl4\nl5", all.text);
 
     // limit beyond remaining lines -> clamp to EOF.
     const tail = try readLineRange(arena, io, path, default_read_limit, 4, 100);
+    try std.testing.expectEqual(@as(?bool, true), tail.final_newline);
     try std.testing.expectEqual(@as(usize, 4), tail.start_line);
     try std.testing.expectEqual(@as(usize, 5), tail.end_line);
     try std.testing.expectEqualStrings("l4\nl5", tail.text);
 
     // Out-of-range offset -> empty window while preserving total_lines.
     const oob = try readLineRange(arena, io, path, default_read_limit, 99, 3);
+    try std.testing.expectEqual(@as(?bool, null), oob.final_newline);
     try std.testing.expectEqual(@as(usize, 5), oob.total_lines);
     try std.testing.expectEqual(@as(usize, 0), oob.start_line);
     try std.testing.expectEqualStrings("", oob.text);
@@ -206,6 +213,7 @@ test "readLineRange:line window, out-of-bounds, limit truncation, and no trailin
     const path2 = dir ++ "/b.txt";
     try write(io, path2, "a\nb\nc");
     const nn = try readLineRange(arena, io, path2, default_read_limit, 1, null);
+    try std.testing.expectEqual(@as(?bool, false), nn.final_newline);
     try std.testing.expectEqual(@as(usize, 3), nn.total_lines);
     try std.testing.expectEqualStrings("a\nb\nc", nn.text);
 
@@ -213,6 +221,7 @@ test "readLineRange:line window, out-of-bounds, limit truncation, and no trailin
     const path3 = dir ++ "/c.txt";
     try write(io, path3, "");
     const empty = try readLineRange(arena, io, path3, default_read_limit, 1, 10);
+    try std.testing.expectEqual(@as(?bool, null), empty.final_newline);
     try std.testing.expectEqual(@as(usize, 0), empty.total_lines);
     try std.testing.expectEqual(@as(usize, 0), empty.start_line);
 }
