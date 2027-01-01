@@ -103,6 +103,12 @@ Use the [paired evaluation](eval/README.md) to compare pass rate, uncached input
 
 Under `[skills]`, set `trusted_project_dirs = ["/absolute/physical/project"]` to restrict project skill discovery to exact physical directory matches. Use `[]` to disable project discovery or omit the setting to keep `include_project_skills` behavior. User skills and explicitly configured extra paths are unaffected.
 
+### Project guidance
+
+To send a project's `AGENTS.md` to the model, set `project_instructions_dirs = ["/absolute/physical/project"]` under `[skills]`. The list is empty by default and independent of skill discovery. Only the exact physical working directory qualifies. Review the file before opting in.
+
+Scoot reads the file once per run. It skips links, non-regular files, empty or invalid UTF-8 text and files over 4,096 bytes. The text counts toward the context budget and goes to the model as user-level guidance. It grants no tool permissions. Scoot omits this input from the session archive and skips it during recovery.
+
 ### MCP connections and discovery
 
 Under `[mcp]`, `eager_limit` defaults to 5. Above this server count, `mcp_search` lists names. Search with `{"server":"github","query":"issue"}` to connect just that server and reuse it on later calls. Set `eager_limit = 0` to defer all connections. The explicit `scoot mcp` diagnostic connects to every configured server.
@@ -113,11 +119,31 @@ All `tools/list` pages for a server share one `tools.timeout_ms` deadline. Each 
 
 ### Optional progress events
 
-Send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to `scoot serve` for newline-delimited progress before the usual final response. Omit `events` for one response per request. Progress rows contain metadata only and omit prompts, model text, tool arguments and output.
+Send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to `scoot serve` for newline-delimited progress before the usual final response. Omit both `events` and `steer` for one response per request. Progress rows contain metadata only and omit prompts, model text, tool arguments and output.
 
 - `retry` reports a `reason` and the scheduled `wait_ms`. The stream also includes `compacted` and `tool_result` events when applicable.
 - On `usage` rows, `prompt`, `completion` and `cached` describe the current turn. Only use `cached` when `cached_known` is true. An explicit `prompt_tokens_details.cached_tokens` takes precedence, including zero. If absent, Scoot recognizes `prompt_cache_hit_tokens`. Missing, invalid or excessive counts are unknown.
 - `terminal` reports `status` (`success` or `error`), `total`, `usage_complete` and task-wide `cached_known`. The cumulative `total` on either event counts observed tokens and is complete only when `usage_complete` is true. The usual reply or error follows on the next line.
+
+### Add instructions during a run
+
+Type `/steer` in the TUI to toggle a pause after each complete tool batch, before the next model turn. Type a note or press Enter to continue. Ctrl-C cancels the run and preserves pending receipts. The task deadline still applies. Approvals remain separate. Retries and text continuations do not prompt again. Notes are saved as user messages and must fit in 4,096 UTF-8 bytes.
+
+For `scoot serve`, send `{"method":"run","params":{"goal":"inspect","steer":true}}`. On each `{"event":"steer","turn":1}` row, send one newline-terminated response. Use `{"method":"steer","params":{"text":"also check tests"}}`, `{"method":"continue"}` or `{"method":"cancel"}`. This works with or without progress events. Zig hosts can pass a `Steering` callback to `runWithSteering`.
+
+### Review a task in a Git worktree
+
+From a source checkout, choose a new directory outside the worktree. The Python helper runs the command once and records the net file changes.
+
+```sh
+python3 scripts/scoot_review.py record /tmp/scoot-review-01 -- scoot -e 'Update the changelog'
+python3 scripts/scoot_review.py diff /tmp/scoot-review-01 > /tmp/task.diff
+python3 scripts/scoot_review.py replay /tmp/scoot-review-01
+```
+
+Replay lists existing edits, changed paths and exit status. To include selected progress metadata, use `record --serve-events DIR -- scoot serve` and request `events`. The helper never re-executes tools or undoes changes.
+
+The diff compares raw files before and after the run. It includes concurrent edits and non-ignored untracked files, skips submodules and only flags binary changes. Temporary copies need disk space. Keep the private directory and exports secure since diffs may contain sensitive text.
 
 ## Multi-Model Profiles
 

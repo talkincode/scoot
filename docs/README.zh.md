@@ -103,6 +103,12 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 
 在 `[skills]` 下设置 `trusted_project_dirs = ["/absolute/physical/project"]`，仅在物理路径完全匹配时自动发现项目技能。设为 `[]` 可关闭项目自动发现，省略时沿用 `include_project_skills` 的行为。用户级技能和显式配置的额外路径不受影响。
 
+### 项目说明
+
+在 `[skills]` 下设置 `project_instructions_dirs = ["/项目的绝对物理路径"]`，才会把该目录的 `AGENTS.md` 发给模型。默认列表为空，和项目技能的信任设置相互独立。当前工作目录的物理路径必须完全匹配，子目录不会继承。启用前请先检查文件内容。
+
+每次运行只读取一次。链接、非常规文件、空文本、无效 UTF-8 或超过 4,096 字节的文件会被跳过。说明按用户级内容计入上下文预算，无法授予工具权限。Scoot 不会把这份输入写入会话存档，恢复中断操作时也不会加载。
+
 ### MCP 连接与发现
 
 在 `[mcp]` 中，`eager_limit` 默认是 5。超过这个服务数时，`mcp_search` 先列出服务名，用 `{"server":"github","query":"issue"}` 查询指定服务才建立连接，后续调用复用连接。设为 0 可让所有服务按需连接。`scoot mcp` 是主动连接全部服务的诊断命令。
@@ -113,11 +119,31 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 
 ### 可选进度事件
 
-本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收进度。省略 `events` 时每次请求只返回一行。进度事件只含元数据，不带提示、模型文本、工具参数或输出。
+本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收进度。同时省略 `events` 和 `steer` 时每次请求只返回一行。进度事件只含元数据，不带提示、模型文本、工具参数或输出。
 
 - `retry` 给出重试原因 `reason` 和计划等待的毫秒数 `wait_ms`。另有 `compacted` 和 `tool_result` 事件。
 - `usage` 中的 `prompt`、`completion`、`cached` 属于当前轮，`total` 为累计已知用量。仅当 `cached_known` 为真时才使用缓存数。优先采用 `prompt_tokens_details.cached_tokens`（包括零），缺少该字段时识别 `prompt_cache_hit_tokens`。缺失、无效或大于输入的缓存数均视为未知。
 - `terminal` 在任务结束时报告 `status`（`success` 或 `error`）、`total`、`usage_complete` 和整个任务的 `cached_known`。只有 `usage_complete` 为真时，累计数才代表完整用量。最终回复或错误仍在下一行。
+
+### 运行中补充指令
+
+在 TUI 输入 `/steer` 切换此功能。开启后，每批工具全部执行完毕、即将开始下一轮模型请求时，输入补充指令或按回车继续。Ctrl-C 取消任务并保留待恢复的工具记录。等待时间计入任务时限。审批仍单独进行，重试和续写不会重复询问。补充内容作为用户消息保存，最多 4,096 个 UTF-8 字节。
+
+使用 `scoot serve` 时发送 `{"method":"run","params":{"goal":"检查项目","steer":true}}`。每次收到形如 `{"event":"steer","turn":1}` 的事件后，回复一行以换行符结尾的 JSON。用 `{"method":"steer","params":{"text":"也检查测试"}}` 补充指令，或用 `{"method":"continue"}` 继续、`{"method":"cancel"}` 取消。该功能与进度事件独立。Zig 宿主可以向 `runWithSteering` 传入 `Steering` 回调。
+
+### 查看 Git 工作区的任务改动
+
+在源码目录中运行以下命令，指定仓库外尚不存在的目录。Python 脚本执行一次任务，记录运行前后的文件净变化。
+
+```sh
+python3 scripts/scoot_review.py record /tmp/scoot-review-01 -- scoot -e 'Update the changelog'
+python3 scripts/scoot_review.py diff /tmp/scoot-review-01 > /tmp/task.diff
+python3 scripts/scoot_review.py replay /tmp/scoot-review-01
+```
+
+回放会列出任务前已有的改动、本次变更路径和退出状态。需要进度元数据时，用 `record --serve-events DIR -- scoot serve` 启动并请求 `events`。回放不会执行工具，也不能撤销操作。
+
+差异按文件原始内容比较，会包含同期其他写入和未被忽略的未跟踪文件。子模块跳过，二进制文件只标示变化。临时副本需要额外磁盘空间。差异可能包含敏感文本，请妥善保管记录和导出文件。
 
 ## 多模型配置与切换
 

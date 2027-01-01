@@ -9,7 +9,7 @@
 //!   - Compact tool-call cards and inline single-key confirmation ([y]/[a]/[n])
 //!   - UTF-8 / CJK display-width-aware wrapping & viewport scrolling (PgUp/PgDn)
 //!   - Line editor with cursor movement, Ctrl-A/E/U/W, history (Up/Down)
-//!   - Slash commands: /help /clear /model /mode /mcp /skills /sessions /resume /fork /exit
+//!   - Slash commands: /help /clear /model /mode /mcp /skills /sessions /resume /fork /steer /exit
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("agent.zig");
@@ -147,12 +147,13 @@ pub fn run(ctx: *Context) !void {
     defer {
         ctx.ag.events = null;
         ctx.ag.confirm = null;
+        ctx.ag.steering = null;
     }
 
     try ui.render();
 
     while (!ui.should_quit) {
-        const key = readKey(in_fd) catch break;
+        const key = readKey(in_fd, ctx.io, null) catch break;
         try ui.handleKey(key);
         if (!ui.should_quit) try ui.render();
     }
@@ -211,8 +212,18 @@ fn readByteTimeout(fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
     }
 }
 
-fn readKey(fd: std.posix.fd_t) !Key {
-    const b = try readByte(fd);
+// A truncated UTF-8 sequence must not hold the session past the deadline.
+fn keyByte(fd: std.posix.fd_t, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !u8 {
+    if (deadline != null) {
+        const timeout = try @import("tools/proc.zig").withinDeadline(io, deadline, std.math.maxInt(i32));
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, @intCast(timeout)) == 0) return error.TaskTimeout;
+    }
+    return readByte(fd);
+}
+
+fn readKey(fd: std.posix.fd_t, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !Key {
+    const b = try keyByte(fd, io, deadline);
     return switch (b) {
         '\r' => .enter,
         '\n' => .newline,
@@ -235,8 +246,9 @@ fn readKey(fd: std.posix.fd_t) !Key {
             var buf = [4]u8{ b, 0, 0, 0 };
             var i: usize = 1;
             while (i < seq_len) : (i += 1) {
-                buf[i] = readByte(fd) catch break :blk .none;
+                buf[i] = try keyByte(fd, io, deadline);
             }
+            if (!std.unicode.utf8ValidateSlice(buf[0..seq_len])) break :blk .none;
             break :blk .{ .utf8 = .{ .bytes = buf, .len = @intCast(seq_len) } };
         },
     };
@@ -635,6 +647,7 @@ const UiState = struct {
                 \\/mcp                   List MCP connection status and discovered tools
                 \\/vault [list|set|rm]   Manage encrypted vault secrets (reference as vault:<name>)
                 \\/usage                 Show session token usage, cache hits, and speed
+                \\/steer                 Toggle input after each tool batch (default off)
                 \\/think                 Toggle expanded reasoning trace (default: collapsed)
                 \\/mouse                 Toggle mouse wheel scrolling (hold Option/Shift to select text)
                 \\/skills                List loaded skills
@@ -645,6 +658,12 @@ const UiState = struct {
                 \\
                 \\Keys: Enter=send, Alt+Enter/Ctrl-J=newline, PgUp/PgDn=scroll, Ctrl-T=think, Up/Down=history, Ctrl-C=clear/quit
             );
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "/steer")) {
+            if (arg.len != 0) return self.addBlock(.err, "Steering", "Use /steer to toggle.");
+            self.ctx.ag.steering = if (self.ctx.ag.steering == null) .{ .ctx = self, .readFn = onSteer } else null;
+            self.status = if (self.ctx.ag.steering != null) "Steering on · Pause after each tool batch" else "Steering off";
             return;
         }
         if (std.mem.eql(u8, cmd, "/think")) {
@@ -1316,6 +1335,52 @@ const UiState = struct {
         }
     }
 
+    fn onSteer(raw: *anyopaque, arena: std.mem.Allocator, _: u32, deadline: ?std.Io.Clock.Timestamp) anyerror!?[]const u8 {
+        const self: *UiState = @ptrCast(@alignCast(raw));
+        self.busy = false;
+        defer {
+            self.busy = true;
+            self.input.clearRetainingCapacity();
+            self.cursor = 0;
+            self.scroll_offset = 0;
+        }
+        const prompt = "Steer · Enter sends · Empty continues · Ctrl-C cancels task";
+        self.status = prompt;
+        try self.render();
+        var overflow = false;
+        while (true) {
+            const key = try readKey(self.in_fd, self.ctx.io, deadline);
+            switch (key) {
+                .ctrl_c, .ctrl_d => return error.Cancelled,
+                .ctrl_u => {
+                    overflow = false;
+                    self.status = prompt;
+                    try self.handleKey(key);
+                },
+                .enter => {
+                    if (overflow) continue;
+                    const text = std.mem.trim(u8, self.input.items, " \t\r\n");
+                    if (text.len == 0) return null;
+                    try self.addBlock(.user, "You", text);
+                    return try arena.dupe(u8, text);
+                },
+                // Reuse the editor without recalling history or running commands.
+                .up, .down, .ctrl_p, .ctrl_n, .ctrl_t => continue,
+                else => {
+                    if (overflow) continue;
+                    try self.handleKey(key);
+                    if (self.input.items.len > agent.Steering.max_bytes) {
+                        overflow = true;
+                        self.status = "Over 4096 bytes · Ctrl-U clears · Ctrl-C cancels task";
+                    }
+                },
+            }
+            // Paint once per paste rather than once per code point.
+            var fds = [_]std.posix.pollfd{.{ .fd = self.in_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (overflow or try std.posix.poll(&fds, 0) == 0) try self.render();
+        }
+    }
+
     fn onConfirm(raw_ctx: *anyopaque, tool_name: []const u8, arguments: []const u8) agent.ConfirmDecision {
         const self: *UiState = @ptrCast(@alignCast(raw_ctx));
         var arena_state = std.heap.ArenaAllocator.init(self.ctx.gpa);
@@ -1328,6 +1393,11 @@ const UiState = struct {
             "Allow {s}: {s}  [y] Yes  [a] Always  [n] No",
             .{ tool_name, summary },
         ) catch "Allow tool call? [y] Yes [a] Always [n] No";
+        if (self.ctx.ag.steering != null) {
+            // Discard type-ahead so a pasted steering line cannot grant approval.
+            const term = std.posix.tcgetattr(self.in_fd) catch return .deny;
+            std.posix.tcsetattr(self.in_fd, .FLUSH, term) catch return .deny;
+        }
         self.confirm_prompt = prompt;
         self.render() catch {};
         defer {
@@ -1336,7 +1406,7 @@ const UiState = struct {
         }
 
         while (true) {
-            const key = readKey(self.in_fd) catch return .deny;
+            const key = readKey(self.in_fd, self.ctx.io, null) catch return .deny;
             switch (key) {
                 .enter => return .allow_once,
                 .escape, .ctrl_c => return .deny,

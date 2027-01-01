@@ -187,6 +187,8 @@ pub const Skills = struct {
     include_project_skills: bool = true,
     /// Omitted preserves discovery. An explicit empty list trusts no projects.
     trusted_project_dirs: ?[]const []const u8 = null,
+    /// Independent opt-in for AGENTS.md. Skill discovery grants no trust here.
+    project_instructions_dirs: []const []const u8 = &.{},
     include_agents_skills: bool = true,
     extra_paths: []const []const u8 = &.{},
 };
@@ -236,6 +238,33 @@ const FileConfig = struct {
     audit: Audit = .{},
     schedule: Schedule = .{},
 };
+
+// Configuration structs have defaults for every field and ignore unknown
+// keys. Look up the known keys directly instead of generating a second
+// per-field pass for defaults. Delegate scalar decoding to std.json.
+fn decodeConfig(comptime T: type, arena: std.mem.Allocator, value: std.json.Value) !T {
+    if (@typeInfo(T) == .@"struct") {
+        if (value != .object) return error.InvalidConfig;
+        var result: T = .{};
+        const info = @typeInfo(T).@"struct";
+        inline for (info.field_names, info.field_types) |name, Field| {
+            try decodeField(Field, arena, &value, name, &@field(result, name));
+        }
+        return result;
+    }
+    if (T == []const ModelProfile or T == []const McpServer or T == []const ScheduleJob) {
+        if (value != .array) return error.InvalidConfig;
+        const Child = @typeInfo(T).pointer.child;
+        const items = try arena.alloc(Child, value.array.items.len);
+        for (items, value.array.items) |*dest, v| dest.* = try decodeConfig(Child, arena, v);
+        return items;
+    }
+    return std.json.parseFromValueLeaky(T, arena, value, .{ .ignore_unknown_fields = true });
+}
+
+noinline fn decodeField(comptime T: type, arena: std.mem.Allocator, value: *const std.json.Value, name: []const u8, dest: *T) !void {
+    if (value.object.get(name)) |v| dest.* = try decodeConfig(T, arena, v);
+}
 
 pub const Config = struct {
     dirs: paths.Paths,
@@ -306,9 +335,7 @@ pub const Config = struct {
 
     // Keep one typed decoder in the static binary for both config formats.
     fn fromValue(arena: std.mem.Allocator, dirs: paths.Paths, active: []const u8, value: std.json.Value) !Config {
-        const fc = std.json.parseFromValueLeaky(FileConfig, arena, value, .{
-            .ignore_unknown_fields = true,
-        }) catch return error.InvalidConfig;
+        const fc = decodeConfig(FileConfig, arena, value) catch return error.InvalidConfig;
         _ = try fc.agent.toolProfile();
         var cfg = Config{
             .dirs = dirs,
@@ -571,16 +598,46 @@ pub const Config = struct {
         return list.items;
     }
 
+    fn trustedProject(io: std.Io, allowed: []const []const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+        if (allowed.len == 0) return null;
+        const here = buf[0 .. std.Io.Dir.cwd().realPath(io, buf) catch return null];
+        for (allowed) |entry| {
+            if (std.mem.eql(u8, entry, here)) return here;
+        }
+        return null;
+    }
+
     fn projectSkills(self: Config, arena: std.mem.Allocator, io: std.Io) !?[]const u8 {
         if (!self.skills.include_project_skills) return null;
         const allowed = self.skills.trusted_project_dirs orelse return ".agents/skills";
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const here = buf[0 .. std.Io.Dir.cwd().realPath(io, &buf) catch return null];
-        for (allowed) |entry| {
-            if (std.mem.eql(u8, entry, here))
-                return try std.fs.path.join(arena, &.{ here, ".agents/skills" });
-        }
-        return null;
+        const here = trustedProject(io, allowed, &buf) orelse return null;
+        return try std.fs.path.join(arena, &.{ here, ".agents/skills" });
+    }
+
+    /// Optional, read-only context for this physical directory. Reject a
+    /// partial document rather than silently cutting off its instructions.
+    pub fn projectInstructions(dirs: []const []const u8, arena: std.mem.Allocator, io: std.Io) !?[]const u8 {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        _ = trustedProject(io, dirs, &buf) orelse return null;
+        const cwd = std.Io.Dir.cwd();
+        const path = "AGENTS.md";
+        // Skip named pipes before open. Recheck the descriptor before reading.
+        const entry = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+        if (entry.kind != .file) return null;
+        const file = cwd.openFile(io, path, .{ .follow_symlinks = false }) catch return null;
+        defer file.close(io);
+        const stat = file.stat(io) catch return null;
+        const limit = 4096;
+        if (stat.kind != .file or stat.nlink != 1 or stat.size > limit) return null;
+        var reader = file.reader(io, &.{});
+        const raw = reader.interface.allocRemaining(arena, .limited(limit)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        if (std.mem.trim(u8, raw, " \r\n\t").len == 0 or !std.unicode.utf8ValidateSlice(raw)) return null;
+        for (raw) |c| if (c < ' ' and c != '\r' and c != '\n' and c != '\t') return null;
+        return raw;
     }
 
     pub fn skillPaths(self: Config, arena: std.mem.Allocator, io: std.Io) ![]const []const u8 {
@@ -748,6 +805,18 @@ test "legacy JSON and TOML share profile validation, defaults and MCP decoding" 
     try std.testing.expectError(error.InvalidConfig, Config.parseJsonConfig(a, dirs, "{"));
 }
 
+test "config: reject invalid objects, repeated sections and array entries" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const dirs = try paths.Paths.fromHome(a, "/tmp/scoot-config-json");
+    for ([_][]const u8{
+        "null",                                             "{\"backend\":null}",              "{\"agent\":{},\"agent\":{}}",
+        "{\"models\":{}}",                                  "{\"mcp\":{\"servers\":[false]}}", "{\"schedule\":{\"jobs\":[null]}}",
+        "{\"skills\":{\"project_instructions_dirs\":[1]}}",
+    }) |text| try std.testing.expectError(error.InvalidConfig, Config.parseJsonConfig(a, dirs, text));
+}
+
 test "config: project skill trust requires an exact cwd and preserves user paths" {
     const io = std.testing.io;
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -775,4 +844,30 @@ test "config: project skill trust requires an exact cwd and preserves user paths
     try std.testing.expect((try cfg.projectSkills(arena, io)) == null);
     cfg.skills = .{};
     try std.testing.expectEqualStrings(".agents/skills", (try cfg.skillPaths(arena, io))[0]);
+}
+
+test "config: instruction directories are explicit and independent of skill discovery" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const dirs = try paths.Paths.fromHome(arena, "/home/test/.scoot");
+    const legacy = try Config.parseTomlConfig(arena, dirs,
+        \\[skills]
+        \\trusted_project_dirs = ["/old"]
+    , null);
+    try std.testing.expectEqual(0, legacy.skills.project_instructions_dirs.len);
+    try std.testing.expect(try Config.projectInstructions(legacy.skills.project_instructions_dirs, arena, std.testing.io) == null);
+    const toml = try Config.parseTomlConfig(arena, dirs,
+        \\[skills]
+        \\enabled = false
+        \\project_instructions_dirs = ["/new"]
+    , null);
+    const json = try Config.parseJsonConfig(arena, dirs,
+        \\{"skills":{"enabled":false,"project_instructions_dirs":["/new"]}}
+    );
+    for ([_]Config{ toml, json }) |cfg| {
+        try std.testing.expect(!cfg.skills.enabled);
+        try std.testing.expect(cfg.skills.trusted_project_dirs == null);
+        try std.testing.expectEqualStrings("/new", cfg.skills.project_instructions_dirs[0]);
+    }
 }

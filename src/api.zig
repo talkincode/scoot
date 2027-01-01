@@ -33,6 +33,7 @@ pub const RunOptions = struct {
     /// Capped at two. Zero disables transient retries.
     max_retries: u32 = 2,
     event_sink: ?*const agent.EventSink = null,
+    steering: ?agent.Steering = null,
     stream: ?bool = null,
 };
 
@@ -109,6 +110,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
 
     state.agent_template = agent.Agent.initClient(&state.client);
     state.agent_template.max_turns = cfg.agent.max_turns;
+    state.agent_template.project_instructions_dirs = cfg.skills.project_instructions_dirs;
     state.agent_template.task_timeout_ms = cfg.agent.task_timeout_ms;
     state.agent_template.max_total_tokens = cfg.agent.max_total_tokens;
     state.agent_template.tool_profile = options.tool_profile orelse try cfg.agent.toolProfile();
@@ -139,6 +141,11 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
 
 pub fn run(rt: *Runtime, goal: []const u8) ![]const u8 {
     return (try runDetailed(rt, goal)).reply;
+}
+
+/// Like run, with optional user input between complete tool batches.
+pub fn runWithSteering(rt: *Runtime, goal: []const u8, steering: agent.Steering) ![]const u8 {
+    return (try runDetailedWithOptions(rt, goal, .{ .steering = steering })).reply;
 }
 
 pub fn runDetailed(rt: *Runtime, goal: []const u8) !RunResult {
@@ -174,6 +181,7 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
 
     ag.skills = refs;
     ag.events = options.event_sink;
+    ag.steering = options.steering;
     ag.stream = options.stream orelse (options.event_sink != null);
 
     ag.max_retries = options.max_retries;

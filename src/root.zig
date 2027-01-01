@@ -7,6 +7,8 @@ pub const Runtime = api.Runtime;
 pub const Options = api.Options;
 pub const start = api.start;
 pub const run = api.run;
+pub const Steering = @import("agent.zig").Steering;
+pub const runWithSteering = api.runWithSteering;
 pub const stop = api.stop;
 
 test {

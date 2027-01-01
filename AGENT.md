@@ -47,6 +47,10 @@ python3 eval/p6_protocol_smoke.py                             # Completion check
 python3 eval/p6_history_smoke.py                              # Long sessions and transcript recall
 python3 eval/p7_session_smoke.py                              # Validate tool batches on resume and fork
 python3 eval/p7_gateway_smoke.py                              # SSE, request fallback, usage and file feedback
+python3 eval/p8_project_smoke.py                              # trusted, bounded AGENTS.md snapshot
+python3 eval/p8_steer_smoke.py                                # serve steering and cancellation
+python3 eval/p8_tui_smoke.py                                  # interactive steering and approvals
+python3 eval/p8_review_test.py                                # read-only Git review and metadata replay
 make eval                                                     # Full 11-case E2E + size gate
 python3 eval/run.py --skip-static                             # Fast live E2E loop
 ```

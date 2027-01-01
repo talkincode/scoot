@@ -106,6 +106,9 @@ include_project_skills = true
 # Optional exact physical working directories for project skills. Omit to
 # allow all projects, or use [] for none. User skill paths are independent.
 # trusted_project_dirs = ["/home/me/project"]
+# Independently opt in to sending this exact directory's AGENTS.md to the
+# model (up to 4096 bytes). Disabled by default, even for trusted skills.
+# project_instructions_dirs = ["/home/me/project"]
 include_agents_skills = true
 extra_paths = []
 
