@@ -43,6 +43,8 @@ python3 eval/p4_smoke.py                                      # MCP discovery, r
 python3 eval/p5_smoke.py                                      # Task time and token limits
 python3 eval/fork_smoke.py                                    # CLI and TUI session forks
 python3 eval/profile_ab_test.py                               # Paired evaluation and usage accounting
+python3 eval/p6_protocol_smoke.py                             # Completion checks and choice isolation
+python3 eval/p6_history_smoke.py                              # Long sessions and transcript recall
 make eval                                                     # Full 11-case E2E + size gate
 python3 eval/run.py --skip-static                             # Fast live E2E loop
 ```

@@ -166,7 +166,7 @@ const builtin_tool_defs = [_]llm.ToolDef{
     },
     .{
         .name = "recall",
-        .description = "Find transcript text by query or 1-based seq. For a saved tool output_id use query with context, or 1-based line offset and limit.",
+        .description = "Search transcript by query (offset = first message seq, limit = hits), or read seq with context. With output_id, offset and limit count lines. All positions are 1-based.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"output_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}}}",
     },
     .{
@@ -252,10 +252,15 @@ const Progress = struct {
         return text.written();
     }
 
+    const footer_bytes = 256;
+
     fn showFooter(ag: *const Agent, sess: *const session.Session) bool {
         if (!ag.budget_feedback) return false;
         const last = sess.last() orelse return false;
-        if (last.role != .tool) return false;
+        return last.role == .tool and footerForBatch(sess);
+    }
+
+    fn footerForBatch(sess: *const session.Session) bool {
         const calls = sess.archiveItems()[sess.context.group].tool_calls;
         return calls.len == 0 or !std.mem.eql(u8, calls[calls.len - 1].name, "context_status");
     }
@@ -372,7 +377,7 @@ pub const Agent = struct {
             over_tokens = self.last_turn_prompt_tokens > (avail * 85) / 100;
         }
         if (progress.history_limit != 0) {
-            const extra = if (partial_len > 0) partial_len + continuation_prompt.len else if (Progress.showFooter(self, sess)) @as(usize, 256) else 0;
+            const extra = if (partial_len > 0) partial_len + continuation_prompt.len else if (Progress.showFooter(self, sess)) @as(usize, Progress.footer_bytes) else 0;
             if (extra >= progress.history_limit) return error.ContextBudgetExceeded;
             const limit = progress.history_limit - extra;
             const used = compressor.historyBytes(sess.items());
@@ -488,8 +493,8 @@ pub const Agent = struct {
                 if (self.audit) |lg| lg.log(.thought, self.redacted(arena, completion.reasoning)) catch {};
             }
 
-            const finish = completion.finish_reason;
-            const cut = std.mem.eql(u8, finish, "length") or std.mem.eql(u8, finish, "max_tokens");
+            const finish = completion.finishKind();
+            const cut = finish == .cut;
             try progress.checkTime(self.io);
             if (opts.remaining_tokens) |left| {
                 const u = completion.usage;
@@ -501,10 +506,9 @@ pub const Agent = struct {
                     return error.TaskTokenBudgetExceeded;
                 progress.spent += u.total_tokens;
             }
-            if (std.mem.eql(u8, finish, "content_filter") or std.mem.eql(u8, finish, "refusal")) return error.ResponseRefused;
+            if (finish == .refused) return error.ResponseRefused;
+            if (finish == .invalid) return error.IncompleteReply;
             const no_calls = completion.tool_calls.len == 0;
-            if (!cut and finish.len != 0 and !std.mem.eql(u8, finish, "stop") and !std.mem.eql(u8, finish, "end_turn") and
-                !(std.mem.eql(u8, finish, "tool_calls") and !no_calls)) return error.IncompleteReply;
             // A truncated batch may contain some syntactically valid calls.
             // Never run any of them, or replay tools to finish prose.
             if (!no_calls and (cut or partial.items.len > 0)) return error.IncompleteReply;
@@ -868,7 +872,12 @@ pub const Agent = struct {
             .recall => blk: {
                 const args = try parseToolArgs(RecallArgs, arena, input);
                 if (args.output_id != null) break :blk try log.recall(arena, args);
-                break :blk try formatRecall(arena, sess, args);
+                var cap = log.recallCap();
+                if (progress.history_limit != 0) {
+                    const footer: usize = if (self.budget_feedback and Progress.footerForBatch(sess)) Progress.footer_bytes else 0;
+                    cap = @min(cap, compressor.toolResultBudget(sess, progress.history_limit -| footer));
+                }
+                break :blk try formatRecall(arena, sess.archiveItems(), args, cap);
             },
             .context_status => progress.line(arena, self, sess),
             .context_pin => compressor.pin(arena, sess, (try parseToolArgs(PinArgs, arena, input)).seq),
@@ -1042,33 +1051,70 @@ fn formatHttp(arena: std.mem.Allocator, url: []const u8, resp: tools.http.Respon
     return std.fmt.allocPrint(arena, "HTTP {d} ({d} bytes):\n{s}", .{ resp.status, resp.body.len, resp.body });
 }
 
-fn formatRecall(arena: std.mem.Allocator, sess: *const session.Session, args: RecallArgs) ![]const u8 {
-    const msgs = sess.archiveItems();
-    if (msgs.len == 0) return arena.dupe(u8, "Session transcript is empty.");
+fn formatRecall(arena: std.mem.Allocator, msgs: []const llm.Message, args: RecallArgs, cap: usize) ![]const u8 {
+    if (cap < 64) return "..."[0..@min(cap, 3)];
+    if (msgs.len == 0) return "Session transcript is empty.";
+    const query = std.mem.trim(u8, args.query orelse "", " \t\r\n");
+    const label = std.fmt.count("[{d}] assistant: ......\n", .{msgs.len});
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
-    const context = @min(args.context orelse 0, 3);
     if (args.seq) |seq| {
         if (seq == 0 or seq > msgs.len) return std.fmt.allocPrint(arena, "seq {d} out of range 1..{d}", .{ seq, msgs.len });
+        if (query.len > cap - label) return "Query too long for budget. Shorten it.";
         const idx = seq - 1;
-        const start = if (idx > context) idx - context else 0;
+        const pos = std.mem.indexOf(u8, msgs[idx].content, query) orelse return "No match in this message.";
+        const context = @min(args.context orelse 0, 3);
+        const start = idx -| context;
         const end = @min(msgs.len, idx + context + 1);
-        for (start..end) |i| try w.print("[{d}] {s}: {s}\n", .{ i + 1, @tagName(msgs[i].role), msgs[i].content });
-        return obs.truncateTokens(arena, aw.written(), 3000);
-    }
-    const q = std.mem.trim(u8, args.query orelse return arena.dupe(u8, "Provide query or seq."), " \t\r\n");
-    if (q.len == 0) return arena.dupe(u8, "Query must not be empty.");
-    const limit = @min(args.limit orelse 8, 20);
-    var hits: usize = 0;
-    for (msgs, 0..) |m, i| {
-        if (hits >= limit) break;
-        if (std.mem.indexOf(u8, m.content, q) != null) {
-            hits += 1;
-            try w.print("[{d}] {s}: {s}\n", .{ i + 1, @tagName(m.role), m.content });
+        // Give the target at least half the budget. Even very large
+        // neighbors must not push it out of the result.
+        const neighbors = end - start - 1;
+        const share = @min(cap / 2, cap - label - query.len) / @max(neighbors, 1);
+        const side = if (share >= label + 16) share else 0;
+        for (start..end) |i| {
+            const room = if (i == idx) cap - neighbors * side else side;
+            if (room == 0) continue;
+            const m = msgs[i];
+            try w.print("[{d}] {s}: ", .{ i + 1, @tagName(m.role) });
+            if (i == idx and query.len != 0) {
+                try output_log.writeExcerpt(w, m.content, pos, query.len, room - label);
+            } else {
+                try w.writeAll(try output_log.preview(arena, m.content, 0, room - label));
+                try w.writeByte('\n');
+            }
         }
+        return aw.written();
     }
-    if (hits == 0) return std.fmt.allocPrint(arena, "No matches in transcript for '{s}'.", .{q});
-    return obs.truncateTokens(arena, aw.written(), 3000);
+
+    if (query.len == 0) return "Provide a nonempty query or seq.";
+    const offset = args.offset orelse 1;
+    const limit = @min(args.limit orelse 8, 20);
+    if (offset == 0 or limit == 0) return "Use positive offset and limit.";
+    const reserve = label + std.fmt.count("... offset={d}", .{msgs.len});
+    if (query.len > cap -| reserve) return "Query too long for budget. Shorten it.";
+    var hits: usize = 0;
+    var calls: []const llm.ToolCall = &.{};
+    search: for (msgs, 0..) |m, i| {
+        if (m.role != .tool) calls = m.tool_calls;
+        if (i + 1 < offset) continue;
+        const pos = std.mem.indexOf(u8, m.content, query) orelse continue;
+        // Don't re-index the transcript pages that this search just added.
+        // Cached output recall starts with a line number and remains searchable.
+        if (m.role == .tool and m.content[0] == '[') {
+            for (calls) |tc| {
+                if (std.mem.eql(u8, tc.name, "recall") and std.mem.eql(u8, tc.id, m.tool_call_id orelse "")) continue :search;
+            }
+        }
+        const room = cap - aw.written().len -| reserve;
+        if (hits == limit or room < query.len) {
+            try w.print("... offset={d}", .{i + 1});
+            return aw.written();
+        }
+        try w.print("[{d}] {s}: ", .{ i + 1, @tagName(m.role) });
+        try output_log.writeExcerpt(w, m.content, pos, query.len, @min(room, @max(1024, query.len + 64)));
+        hits += 1;
+    }
+    return if (hits == 0) "No matches in transcript." else aw.written();
 }
 
 fn toolErrorText(arena: std.mem.Allocator, err: anyerror) ![]u8 {
@@ -1301,4 +1347,94 @@ test "agent: per-task limits reset independently of session usage and expired ap
     try std.testing.expectError(error.TaskTimeout, ag.run(gpa, &sess));
     try std.testing.expect(!ag.session_auto_approve);
     try std.testing.expectEqual(llm.Role.user, sess.last().?.role);
+}
+
+test "recall: page by absolute message number without searching previous transcript results" {
+    const t = std.testing;
+    var state = std.heap.ArenaAllocator.init(t.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const msgs = [_]llm.Message{
+        .{ .role = .user, .content = "key first" },
+        .{ .role = .assistant, .content = "", .tool_calls = &.{
+            .{ .name = "recall", .id = "r", .arguments = "{}" },
+            .{ .name = "bash", .id = "b", .arguments = "{}" },
+            .{ .name = "recall", .id = "c", .arguments = "{\"output_id\":\"id\"}" },
+        } },
+        .{ .role = .tool, .tool_call_id = "r", .content = "[1] user: key first" },
+        .{ .role = .tool, .tool_call_id = "b", .content = "[log] key second" },
+        .{ .role = .tool, .tool_call_id = "c", .content = "1: key last" },
+        .{ .role = .assistant, .content = "done" },
+    };
+    const first = try formatRecall(a, &msgs, .{ .query = "key", .limit = 1 }, 8192);
+    try t.expectEqualStrings("[1] user: key first\n... offset=4", first);
+    const second = try formatRecall(a, &msgs, .{ .query = "key", .offset = 4 }, 8192);
+    try t.expectEqualStrings("[4] tool: [log] key second\n[5] tool: 1: key last\n", second);
+    try t.expectEqualStrings("No matches in transcript.", try formatRecall(a, &msgs, .{ .query = "key", .offset = 6 }, 8192));
+    try t.expectEqualStrings("Use positive offset and limit.", try formatRecall(a, &msgs, .{ .query = "key", .limit = 0 }, 8192));
+    try t.expectEqualStrings("Use positive offset and limit.", try formatRecall(a, &msgs, .{ .query = "key", .offset = 0 }, 8192));
+}
+
+test "recall: preserve complete matches, UTF-8 and progress even near the byte limit" {
+    const t = std.testing;
+    var state = std.heap.ArenaAllocator.init(t.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.splatBytesAll("前🙂", 500);
+    const start = text.written().len;
+    try text.writer.splatBytesAll("命中", 190);
+    const end = text.written().len;
+    try text.writer.splatBytesAll("🙂后", 500);
+    const needle = text.written()[start..end];
+    const msgs = [_]llm.Message{
+        .{ .role = .assistant, .content = text.written() },
+        .{ .role = .user, .content = "other" },
+        .{ .role = .assistant, .content = needle },
+    };
+    for ([_]usize{ 1, 8, 63, 64, 127, 512, 8192 }) |cap| {
+        const page = try formatRecall(a, &msgs, .{ .query = "命中" }, cap);
+        try t.expect(page.len <= cap);
+        try t.expect(std.unicode.utf8ValidateSlice(page));
+        if (cap >= 64) try t.expect(std.mem.indexOf(u8, page, "命中") != null);
+    }
+    for (0..70) |extra| {
+        const cap = needle.len + extra;
+        const page = try formatRecall(a, &msgs, .{ .query = needle }, cap);
+        try t.expect(page.len <= cap);
+        try t.expect(std.unicode.utf8ValidateSlice(page));
+        if (std.mem.indexOf(u8, page, needle) != null) {
+            try t.expect(std.mem.endsWith(u8, page, "... offset=3"));
+        } else {
+            try t.expect(extra < 40);
+            try t.expect(std.mem.indexOf(u8, page, "Shorten") != null);
+        }
+    }
+}
+
+test "recall: seq preserves the target and its neighbors within budget" {
+    const t = std.testing;
+    var state = std.heap.ArenaAllocator.init(t.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.splatBytesAll("内容", 1000);
+    const target = try std.mem.concat(a, u8, &.{ text.written(), "重点", text.written() });
+    const msgs = [_]llm.Message{
+        .{ .role = .user, .content = text.written() },
+        .{ .role = .assistant, .content = target },
+        .{ .role = .user, .content = "after" },
+    };
+    const hit = try formatRecall(a, &msgs, .{ .seq = 2, .query = "重点", .context = 3 }, 512);
+    try t.expect(hit.len <= 512);
+    try t.expect(std.unicode.utf8ValidateSlice(hit));
+    for ([_][]const u8{ "[1] user:", "[2] assistant:", "重点", "[3] user: after" }) |part| {
+        try t.expect(std.mem.indexOf(u8, hit, part) != null);
+    }
+    const tiny = try formatRecall(a, &msgs, .{ .seq = 3, .context = 3 }, 64);
+    try t.expectEqualStrings("[3] user: after\n", tiny);
+    const prior = try formatRecall(a, &msgs, .{ .seq = 2 }, 512);
+    try t.expect(prior.len <= 512);
+    try t.expect(std.unicode.utf8ValidateSlice(prior));
+    try t.expect(std.mem.indexOf(u8, prior, "omitted middle") != null);
 }

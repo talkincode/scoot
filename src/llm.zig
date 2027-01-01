@@ -321,6 +321,17 @@ pub const Completion = struct {
     finish_reason: []const u8 = "",
     id: []const u8 = "",
     usage: Usage = .{},
+
+    // Empty is reserved for legacy streams terminated by [DONE] and for
+    // embedded callbacks. A JSON response must supply an explicit reason.
+    pub fn finishKind(self: *const Completion) enum { complete, cut, refused, invalid } {
+        const reason = self.finish_reason;
+        if (reason.len == 0 or std.mem.eql(u8, reason, "stop") or std.mem.eql(u8, reason, "end_turn")) return .complete;
+        if (std.mem.eql(u8, reason, "tool_calls") and self.tool_calls.len > 0) return .complete;
+        if (std.mem.eql(u8, reason, "length") or std.mem.eql(u8, reason, "max_tokens")) return .cut;
+        if (std.mem.eql(u8, reason, "refusal") or std.mem.eql(u8, reason, "content_filter")) return .refused;
+        return .invalid;
+    }
 };
 
 pub const Client = struct {
@@ -356,7 +367,10 @@ pub const Client = struct {
         var local_retry: Retry = .{};
         const retry = opts.retry orelse &local_retry;
         retry.begin(self.io, self.timeout_ms);
-        const body = try buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body);
+        const body = buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body) catch |err| {
+            self.clearLastError();
+            return err;
+        };
         if (retry.rejected_size) |size| {
             // JSON escaping, tool declarations and message framing all count.
             // Do not clear the original provider error on a no-op compression.
@@ -585,40 +599,32 @@ fn doChatRequest(
         return .{ .status = status, .raw_error = err_body, .retry_after = after };
     }
 
-    if (is_sse or opts.stream) {
-        // Peek first non-whitespace byte if content-type wasn't explicitly SSE, so a
-        // server ignoring stream:true and returning JSON still parses seamlessly.
-        if (!is_sse) {
-            const full = reader.allocRemaining(arena, .limited(8 * 1024 * 1024)) catch |e|
-                return .{ .status = status, .err = @errorName(e) };
-            const trimmed = std.mem.trimStart(u8, full, " \t\r\n");
-            if (trimmed.len > 0 and trimmed[0] == '{') {
-                const comp = parseJsonResponse(arena, trimmed, history) catch |e|
-                    return .{ .status = status, .err = @errorName(e), .raw_error = full };
-                if (opts.sink) |s| {
-                    s.emitReasoning(comp.reasoning);
-                    s.emitContent(comp.content);
-                }
-                return .{ .status = status, .completion = comp };
-            }
-            var buffered = std.Io.Reader.fixed(full);
-            const comp = readSseStream(arena, &buffered, opts.sink, history) catch |e|
-                return .{ .status = status, .err = @errorName(e), .raw_error = full };
-            return .{ .status = status, .completion = comp };
-        }
-
+    if (is_sse) {
         const comp = readSseStream(arena, reader, opts.sink, history) catch |e|
             return .{ .status = status, .err = @errorName(e) };
         return .{ .status = status, .completion = comp };
     }
 
-    const resp_body = reader.allocRemaining(arena, .limited(8 * 1024 * 1024)) catch |e|
+    // A gateway can ignore stream:true or omit the SSE content type. Use the
+    // same checks for both JSON paths. Never surface the raw 2xx body on a
+    // protocol error: it can contain private text or tool arguments.
+    const body_bytes = reader.allocRemaining(arena, .limited(8 * 1024 * 1024)) catch |e|
         return .{ .status = status, .err = @errorName(e) };
-    const comp = parseJsonResponse(arena, resp_body, history) catch |e|
-        return .{ .status = status, .err = @errorName(e), .raw_error = resp_body };
-    if (opts.sink) |s| {
-        s.emitReasoning(comp.reasoning);
-        s.emitContent(comp.content);
+    const trimmed = std.mem.trimStart(u8, body_bytes, " \t\r\n");
+    if (opts.stream and !std.mem.startsWith(u8, trimmed, "{")) {
+        var buffered = std.Io.Reader.fixed(body_bytes);
+        const comp = readSseStream(arena, &buffered, opts.sink, history) catch |e|
+            return .{ .status = status, .err = @errorName(e) };
+        return .{ .status = status, .completion = comp };
+    }
+    const comp = parseJsonResponse(arena, trimmed, history) catch |e|
+        return .{ .status = status, .err = @errorName(e) };
+    if (opts.sink) |sink| {
+        const kind = comp.finishKind();
+        if (kind == .complete or (kind == .cut and comp.tool_calls.len == 0)) {
+            sink.emitReasoning(comp.reasoning);
+            sink.emitContent(comp.content);
+        }
     }
     return .{ .status = status, .completion = comp };
 }
@@ -750,6 +756,11 @@ fn writeExtraBody(w: *std.Io.Writer, extra: std.json.Value, params: ModelParams,
     var it = extra.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
+        // Scoot can execute a batch of tools, but only from one candidate.
+        if (std.mem.eql(u8, key, "n")) {
+            const n = entry.value_ptr.*;
+            if (n != .integer or n.integer != 1) return error.UnsupportedChoiceCount;
+        }
         if (isReservedRequestField(key) or params.isEmittedField(opts.temperature, key)) continue;
         if (opts.remaining_tokens != null and (std.mem.eql(u8, key, "max_tokens") or std.mem.eql(u8, key, "max_completion_tokens"))) continue;
         try w.writeByte(',');
@@ -807,6 +818,19 @@ fn fillCallIds(arena: std.mem.Allocator, calls: []ToolCall, history: []const Mes
     }
 }
 
+// A choice is an alternative reply, not a parallel tool slot. Check the
+// outer index on every frame before merging any of its inner tool deltas.
+fn singleChoice(choices: std.json.Value) !std.json.ObjectMap {
+    if (choices != .array or choices.array.items.len == 0) return error.MalformedResponse;
+    if (choices.array.items.len != 1) return error.AmbiguousChoice;
+    const choice = choices.array.items[0];
+    if (choice != .object) return error.MalformedResponse;
+    if (choice.object.get("index")) |idx| {
+        if (idx != .integer or idx.integer != 0) return error.AmbiguousChoice;
+    }
+    return choice.object;
+}
+
 const PartialToolCall = struct {
     id: []const u8 = "",
     // Each bit tracks an index used by this call. Some gateways reuse an
@@ -854,15 +878,18 @@ const SseAccumulator = struct {
             const parsed_u = parseUsageValue(uv);
             if (parsed_u.has_usage) self.usage = parsed_u;
         }
-        const choices_val = parsed.object.get("choices") orelse return false;
-        if (choices_val != .array or choices_val.array.items.len == 0) return false;
-        const choice = choices_val.array.items[0];
-        if (choice != .object) return false;
+        const choices = parsed.object.get("choices") orelse return false;
+        if (choices == .array and choices.array.items.len == 0) return false; // usage-only tail
+        const choice = try singleChoice(choices);
+        // A later frame must not overwrite a truncation or add tools to a
+        // finished reply. Metadata and usage-only frames returned above.
+        if (self.finish_reason.len != 0) return error.IncompleteStream;
 
-        if (choice.object.get("finish_reason")) |fr| {
+        if (choice.get("finish_reason")) |fr| {
+            if (fr != .null and fr != .string) return error.MalformedResponse;
             if (fr == .string and fr.string.len > 0) self.finish_reason = fr.string;
         }
-        const delta_val = choice.object.get("delta") orelse return false;
+        const delta_val = choice.get("delta") orelse return false;
         if (delta_val != .object) return false;
         const delta = delta_val.object;
         if (hasRefusal(delta)) self.refused = true;
@@ -1032,14 +1059,12 @@ fn parseJsonResponse(arena: std.mem.Allocator, body: []const u8, history: []cons
         return error.MalformedResponse;
     if (parsed != .object) return error.MalformedResponse;
 
+    if (parsed.object.get("error")) |e| if (e != .null) return error.BackendReportedError;
     const id = if (parsed.object.get("id")) |iv| (if (iv == .string) iv.string else "") else "";
-    const choices_val = parsed.object.get("choices") orelse return error.MalformedResponse;
-    if (choices_val != .array or choices_val.array.items.len == 0) return error.MalformedResponse;
-    const choice = choices_val.array.items[0];
-    if (choice != .object) return error.MalformedResponse;
-
-    const finish_reason = if (choice.object.get("finish_reason")) |fr| (if (fr == .string) fr.string else "") else "";
-    const msg_val = choice.object.get("message") orelse return error.MalformedResponse;
+    const choice = try singleChoice(parsed.object.get("choices") orelse return error.MalformedResponse);
+    const reason = choice.get("finish_reason") orelse return error.IncompleteReply;
+    if (reason != .string or reason.string.len == 0) return error.IncompleteReply;
+    const msg_val = choice.get("message") orelse return error.MalformedResponse;
     if (msg_val != .object) return error.MalformedResponse;
     const msg = msg_val.object;
 
@@ -1076,14 +1101,16 @@ fn parseJsonResponse(arena: std.mem.Allocator, body: []const u8, history: []cons
 
     try fillCallIds(arena, calls.items, history);
     const usage = if (parsed.object.get("usage")) |uv| parseUsageValue(uv) else Usage{};
-    return .{
+    const reply = Completion{
         .content = content,
         .reasoning = reasoning,
         .tool_calls = calls.items,
-        .finish_reason = if (hasRefusal(msg)) "refusal" else finish_reason,
+        .finish_reason = if (hasRefusal(msg)) "refusal" else reason.string,
         .id = id,
         .usage = usage,
     };
+    if (reply.finishKind() == .invalid) return error.IncompleteReply;
+    return reply;
 }
 
 fn hasRefusal(obj: std.json.ObjectMap) bool {
@@ -1204,9 +1231,10 @@ test "streamed calls follow IDs across omitted and reused indices" {
         \\
     ;
     const tails =
-        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"B","function":{"arguments":"b\"}"}},{"id":"A","function":{"arguments":"a\"}"}}]},"finish_reason":"tool_calls"}]}
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"B","function":{"arguments":"b\"}"}},{"id":"A","function":{"arguments":"a\"}"}}]}}]}
     ;
-    const reply = try parseSsePayload(arena, begin ++ tails, null);
+    const finish = "\ndata: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n";
+    const reply = try parseSsePayload(arena, begin ++ tails ++ finish, null);
     try std.testing.expectEqual(2, reply.tool_calls.len);
     try std.testing.expectEqualStrings("A", reply.tool_calls[0].id);
     try std.testing.expectEqualStrings("{\"command\":\"a\"}", reply.tool_calls[0].arguments);
@@ -1221,6 +1249,7 @@ test "streamed calls follow IDs across omitted and reused indices" {
         \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"?"}}]}}]}
     ;
     try std.testing.expectError(error.AmbiguousToolCall, parseSsePayload(arena, begin ++ tails ++ "\n" ++ reused, null));
+    try std.testing.expectError(error.IncompleteStream, parseSsePayload(arena, begin ++ tails ++ finish ++ reused, null));
 }
 
 test "streamed calls accept missing indices and enforce both count and index limits" {
@@ -1266,13 +1295,13 @@ test "synthetic IDs avoid request history and later supplied IDs in both formats
     ;
     const stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":" ++ calls ++ "}}]}\ndata: [DONE]\n";
     var reader = std.Io.Reader.fixed(stream);
-    const json = "{\"choices\":[{\"message\":{\"tool_calls\":" ++ calls ++ "}}]}";
+    const json = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"tool_calls\":" ++ calls ++ "}}]}";
     for ([_]Completion{ try readSseStream(arena, &reader, null, &history), try parseJsonResponse(arena, json, &history) }) |reply| {
         try std.testing.expectEqualStrings("call_2", reply.tool_calls[0].id);
         try std.testing.expectEqualStrings("call_1", reply.tool_calls[1].id);
     }
     const duplicate =
-        \\{"choices":[{"message":{"tool_calls":[{"id":"dup","function":{"name":"x"}},{"id":"dup","function":{"name":"y"}}]}}]}
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"dup","function":{"name":"x"}},{"id":"dup","function":{"name":"y"}}]}}]}
     ;
     try std.testing.expectError(error.AmbiguousToolCall, parseNonStreaming(arena, duplicate));
 }
@@ -1417,4 +1446,28 @@ test "request retries: no larger JSON body or expired deadline is sent" {
     retry = .{ .deadline = .now(std.testing.io, .awake) };
     try std.testing.expectError(error.BackendError, client.chat(arena, &original, opts));
     try std.testing.expectEqualStrings("backend request exceeded hard timeout", client.lastErrorBody());
+}
+
+test "only one requested choice can reach the model" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_][]const u8{ "2", "0", "-1", "\"1\"", "null", "true" }) |n| {
+        const raw = try std.fmt.allocPrint(arena, "{{\"n\":{s}}}", .{n});
+        const extra = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        try std.testing.expectError(error.UnsupportedChoiceCount, buildRequestBody(arena, "model", &.{}, .{}, .{}, extra));
+    }
+}
+
+test "JSON completion must be final, unambiguous and free of errors" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const valid = "{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok\"}}";
+    try std.testing.expectError(error.BackendReportedError, parseNonStreaming(arena, "{\"error\":{},\"choices\":[" ++ valid ++ "]}"));
+    try std.testing.expectError(error.AmbiguousChoice, parseNonStreaming(arena, "{\"choices\":[" ++ valid ++ "," ++ valid ++ "]}"));
+    try std.testing.expectError(error.IncompleteReply, parseNonStreaming(arena, "{\"choices\":[{\"message\":{\"content\":\"partial\"}}]}"));
+    try std.testing.expectError(error.IncompleteReply, parseNonStreaming(arena, "{\"choices\":[{\"message\":{},\"finish_reason\":\"tool_calls\"}]}"));
+    const complete = try parseNonStreaming(arena, "{\"error\":null,\"choices\":[" ++ valid ++ "]}");
+    try std.testing.expectEqualStrings("ok", complete.content);
 }

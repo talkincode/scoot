@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     // size-optimized CLI releases. Use -Dstrip=false for stack unwinding.
     if (optimize == .small and strip and (linux_musl or target.result.os.tag == .macos)) {
         exe.root_module.unwind_tables = .none;
+        if (linux_musl) exe.lto = .full;
     }
     if (target.result.abi.isAndroid()) {
         // Android's loader requires PIE. The dedicated script supplies the NDK
