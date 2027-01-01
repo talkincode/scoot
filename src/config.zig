@@ -158,11 +158,18 @@ pub const ModelProfile = struct {
     }
 };
 
+pub const ToolProfile = enum { full, minimal };
+
 pub const Agent = struct {
+    tool_profile: []const u8 = "full",
     budget_feedback: bool = true,
     max_turns: u32 = 32,
     compactor: []const u8 = "extractive",
     context_budget_bytes: usize = default_context_budget_bytes,
+
+    pub fn toolProfile(self: Agent) !ToolProfile {
+        return std.meta.stringToEnum(ToolProfile, self.tool_profile) orelse error.InvalidToolProfile;
+    }
 };
 
 pub const Tools = struct {
@@ -266,10 +273,8 @@ pub const Config = struct {
     }
 
     pub fn parseJsonConfig(arena: std.mem.Allocator, dirs: paths.Paths, raw: []const u8) !Config {
-        const fc = std.json.parseFromSliceLeaky(FileConfig, arena, raw, .{
-            .ignore_unknown_fields = true,
-        }) catch return error.InvalidConfig;
-        return fromFileConfig(dirs, dirs.config_file, fc);
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.InvalidConfig;
+        return fromValue(arena, dirs, dirs.config_file, value);
     }
 
     pub fn parseTomlConfig(
@@ -283,10 +288,7 @@ pub const Config = struct {
             if (report) |r| r.toml_diag = diag;
             return error.InvalidConfig;
         };
-        const fc = std.json.parseFromValueLeaky(FileConfig, arena, value, .{
-            .ignore_unknown_fields = true,
-        }) catch return error.InvalidConfig;
-        return fromFileConfig(dirs, dirs.config_toml_file, fc);
+        return fromValue(arena, dirs, dirs.config_toml_file, value);
     }
 
     fn defaultWithActivePath(dirs: paths.Paths, active: []const u8) Config {
@@ -296,7 +298,12 @@ pub const Config = struct {
         };
     }
 
-    fn fromFileConfig(dirs: paths.Paths, active: []const u8, fc: FileConfig) Config {
+    // Keep one typed decoder in the static binary for both config formats.
+    fn fromValue(arena: std.mem.Allocator, dirs: paths.Paths, active: []const u8, value: std.json.Value) !Config {
+        const fc = std.json.parseFromValueLeaky(FileConfig, arena, value, .{
+            .ignore_unknown_fields = true,
+        }) catch return error.InvalidConfig;
+        _ = try fc.agent.toolProfile();
         var cfg = Config{
             .dirs = dirs,
             .active_config_file = active,
@@ -700,4 +707,27 @@ test "config: multi-model [[models]] profiles, default selection, and clean swit
         if (std.mem.eql(u8, e, "DEEPSEEK_API_KEY")) has_ds_env = true;
     }
     try std.testing.expect(has_ds_env);
+}
+
+test "legacy JSON and TOML share profile validation, defaults and MCP decoding" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const dirs = try paths.Paths.fromHome(a, "/tmp/scoot-config-json");
+    const cfg = try Config.parseJsonConfig(a, dirs,
+        \\{"unknown":true,"backend":{"model":"test","temperature":0.25,"extra_body":{"flag":true}},
+        \\ "agent":{"tool_profile":"minimal","max_turns":7},
+        \\ "mcp":{"servers":[{"name":"demo","command":"echo","args":["a","b"]}]}}
+    );
+    try std.testing.expectEqualStrings(dirs.config_file, cfg.active_config_file);
+    try std.testing.expectEqualStrings("test", cfg.backend.model);
+    try std.testing.expectEqual(0.25, cfg.backend.temperature.?);
+    try std.testing.expect(cfg.backend.extra_body.?.object.get("flag").?.bool);
+    try std.testing.expectEqual(.minimal, try cfg.agent.toolProfile());
+    try std.testing.expectEqual(7, cfg.agent.max_turns);
+    try std.testing.expectEqualStrings("b", cfg.mcp.servers[0].args[1]);
+    try std.testing.expectEqual(.full, try (try Config.parseJsonConfig(a, dirs, "{}")).agent.toolProfile());
+    try std.testing.expectError(error.InvalidToolProfile, Config.parseJsonConfig(a, dirs, "{\"agent\":{\"tool_profile\":\"other\"}}"));
+    try std.testing.expectError(error.InvalidConfig, Config.parseJsonConfig(a, dirs, "{\"agent\":{\"max_turns\":-1}}"));
+    try std.testing.expectError(error.InvalidConfig, Config.parseJsonConfig(a, dirs, "{"));
 }

@@ -9,6 +9,7 @@ Hermetic end-to-end evaluation suite for Scoot. Every run creates isolated tempo
 zig build -Doptimize=ReleaseSmall
 python3 eval/session_smoke.py
 python3 eval/agent_smoke.py
+python3 eval/recovery_smoke.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -28,7 +29,9 @@ SCOOT_BASE_URL=http://127.0.0.1:8900/v1 SCOOT_MODEL=Qwen4-35B-A3B-4bit python3 e
 python3 eval/run.py --json
 ```
 
-The offline agent suite exercises JSON and SSE recovery, rejected partial tool batches, output recall, redaction, cache opt-out, budget feedback, compaction and pin replay. It also runs a local stdio MCP fixture through discovery, repeat calls and readonly enforcement. Pass a binary path as the first argument to test a separate build. Run `zig build test` for the MCP approval hook and denial checks.
+The offline agent suite exercises JSON and SSE recovery, rejected partial tool batches, output recall, redaction, cache opt-out, budget feedback, compaction and pin replay. It checks the full and minimal tool profiles and runs a local stdio MCP fixture through discovery, repeat calls and readonly enforcement. Pass a binary path as the first argument to test a separate build. Run `zig build test` for the MCP approval hook and denial checks.
+
+The offline recovery suite kills a CLI process after a shell write, checks the missing receipt and verifies that recovery never repeats the write. It also covers active locks, turn limits, denied calls, failed transcript saves and offline acknowledgment. Run `python3 eval/recovery_smoke.py /path/to/scoot` to check a separate build.
 
 ## Cases
 

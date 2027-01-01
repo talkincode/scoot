@@ -171,6 +171,9 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
     var latest = n;
     while (latest > prefix and archive[latest - 1].role != .user) latest -= 1;
     const user = if (latest > prefix) latest - 1 else n;
+    // The one-shot recovery note immediately precedes the verification prompt.
+    // Never let a successful response discard unseen unknown outcomes.
+    const receipt = if (sess.journal.recovering and user > 0 and user < n) user - 1 else n;
 
     var next = state;
     const summary = state.summary orelse n;
@@ -180,7 +183,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
         const before = historyBytes(sess.items());
         var required: usize = 0;
         for (archive, 0..) |m, i| {
-            if (i < prefix or i == user or state.pinned(i)) {
+            if (i < prefix or i == user or i == receipt or state.pinned(i)) {
                 required += historyBytes(archive[i..][0..1]);
             } else if (i == summary) required += m.content.len;
         }
@@ -194,7 +197,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
             const start = groupStart(archive, cut - 1);
             const newest_tools = cut == n and archive[start].tool_calls.len > 0;
             if (start < desired and !newest_tools) break;
-            if (start != user and !state.pinned(start)) {
+            if (start != user and start != receipt and !state.pinned(start)) {
                 var cost = historyBytes(archive[start..cut]);
                 if (summary >= start and summary < cut) cost -= archive[summary].content.len;
                 if (cost > room) {
@@ -239,7 +242,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
             try adopt(gpa, &owned, marker);
             if (marker.len > 0) try rebuilt.append(gpa, .{ .role = .assistant, .content = marker });
         }
-        if (i < prefix or i >= next.suffix or i == user or state.pinned(i)) {
+        if (i < prefix or i >= next.suffix or i == user or i == receipt or state.pinned(i)) {
             var shown = m;
             if (i >= next.suffix and i < next.clip_end and m.role == .tool and i != summary and m.content.len > next.clip_limit) {
                 const notice = "\n[truncated; use recall]";

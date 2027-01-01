@@ -73,6 +73,9 @@ api_key_env = "OPENAI_API_KEY"
 # reasoning_effort = "medium"
 
 [agent]
+# minimal omits outline and http_request. It also omits grep and glob when shell
+# access is available. Existing permissions, configured skills and MCP still apply.
+tool_profile = "full"
 max_turns = 32
 compactor = "extractive"
 context_budget_bytes = 200000

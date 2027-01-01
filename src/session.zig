@@ -4,6 +4,7 @@ const std = @import("std");
 const llm = @import("llm.zig");
 const compressor = @import("compressor.zig");
 const jsonio = @import("jsonio.zig");
+const recovery = @import("recovery.zig");
 
 pub const max_session_jsonl_bytes: usize = 10 * 1024 * 1024;
 const jsonl_line_buffer_bytes: usize = (1 << 20) + 4096;
@@ -26,6 +27,15 @@ pub const Session = struct {
     archive: std.ArrayList(llm.Message) = .empty,
     active_only: std.ArrayList([]const u8) = .empty,
     context: compressor.Context = .{},
+    journal: recovery.Journal = .{},
+    needs_reload: bool = false,
+
+    // Another process can reconcile the journal as soon as we release it.
+    // This in-memory history must never overwrite that newer transcript.
+    pub fn interrupt(self: *Session) void {
+        if (self.journal.file != null) self.needs_reload = true;
+        self.journal.close();
+    }
 
     pub fn init(id: []const u8) Session {
         return .{ .id = id };
@@ -120,6 +130,7 @@ pub const Session = struct {
     }
 
     pub fn clear(self: *Session, gpa: std.mem.Allocator) void {
+        self.journal.close();
         freeArchivedMessages(gpa, self.archive.items);
         for (self.active_only.items) |content| gpa.free(content);
         self.messages.clearRetainingCapacity();
@@ -129,6 +140,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session, gpa: std.mem.Allocator) void {
+        self.journal.close();
         freeArchivedMessages(gpa, self.archive.items);
         for (self.active_only.items) |content| gpa.free(content);
         self.messages.deinit(gpa);
@@ -141,7 +153,9 @@ pub const Session = struct {
     }
 
     /// Publish a complete, loadable transcript in a single same-directory rename.
-    pub fn persist(self: *const Session, io: std.Io, sessions_dir: []const u8) !void {
+    pub fn persist(self: *Session, io: std.Io, sessions_dir: []const u8) !void {
+        if (self.needs_reload) return error.SessionReloadRequired;
+        errdefer self.interrupt();
         if (!isSafeSessionId(self.id)) return error.InvalidSessionId;
         const history = self.archiveItems();
         if (history.len == 0 or !isFinalReply(history[history.len - 1])) return error.InvalidSessionLog;
@@ -166,7 +180,14 @@ pub const Session = struct {
         try fw.interface.flush();
         if (fw.logicalPos() > max_session_jsonl_bytes) return error.SessionTooLarge;
         try pending.file.sync(io);
+        if (self.journal.file == null) try recovery.requireClear(io, sessions_dir, self.id);
         try pending.replace(io);
+        // A crash between these operations leaves a conservative warning.
+        // A different session or a stale TUI view cannot clear this run.
+        self.journal.remove(sessions_dir, self.id) catch |err| {
+            // Publication succeeded. Reporting a failed save invites a retry.
+            std.log.err("Transcript saved, recovery cleanup failed ({s}). Inspect with scoot recover show {s}", .{ @errorName(err), self.id });
+        };
     }
 };
 
@@ -481,4 +502,35 @@ test "session: oversize writes preserve the previous transcript and clean up sta
     var it = tmp.dir.iterate();
     try std.testing.expectEqualStrings("keep.jsonl", (try it.next(io)).?.name);
     try std.testing.expect((try it.next(io)) == null);
+}
+
+test "session: stale interactive history cannot overwrite an external recovery" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var stale = Session.init("cli-1");
+    defer stale.deinit(gpa);
+    var item: recovery.Entry = .{ .session_id = stale.id, .turn = 1, .tool = "bash", .call_id = "c0", .may_write = true };
+    try stale.journal.begin(io, dir, &item);
+    try std.testing.expectError(error.InvalidSessionLog, stale.persist(io, dir));
+    try std.testing.expect(stale.needs_reload);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var other = Session.init(stale.id);
+    defer other.deinit(gpa);
+    _ = try other.journal.read(a, io, dir, stale.id, .recover);
+    try other.append(gpa, .user, "verified");
+    try other.append(gpa, .assistant, "reconciled");
+    try other.persist(io, dir);
+
+    stale.clear(gpa);
+    try stale.append(gpa, .assistant, "stale reply");
+    try std.testing.expectError(error.SessionReloadRequired, stale.persist(io, dir));
+    const loaded = try loadById(a, io, dir, stale.id);
+    try std.testing.expectEqualStrings("reconciled", loaded.messages[1].content);
 }

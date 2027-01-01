@@ -19,6 +19,7 @@ const markdown = @import("markdown.zig");
 const policy = @import("policy.zig");
 const secret = @import("secret.zig");
 const session = @import("session.zig");
+const recovery = @import("recovery.zig");
 const mcp = @import("tools/mcp.zig");
 const vault_mod = @import("vault.zig");
 
@@ -155,9 +156,6 @@ pub fn run(ctx: *Context) !void {
         try ui.handleKey(key);
         if (!ui.should_quit) try ui.render();
     }
-
-    // Persist session on exit.
-    ctx.sess.persist(ctx.io, ctx.sessions_dir) catch {};
 }
 
 const Key = union(enum) {
@@ -669,6 +667,7 @@ const UiState = struct {
             return;
         }
         if (std.mem.eql(u8, cmd, "/clear")) {
+            if (try self.currentSessionBlocked()) return;
             self.ctx.sess.clear(gpa);
             self.ctx.ag.usage = .{};
             self.ctx.ag.last_turn_prompt_tokens = 0;
@@ -798,6 +797,7 @@ const UiState = struct {
             }
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             defer arena_state.deinit();
+            if (try self.recoveryBlocked(target)) return;
             const loaded = session.loadById(arena_state.allocator(), self.ctx.io, self.ctx.sessions_dir, target) catch |err| {
                 var buf: [128]u8 = undefined;
                 const msg = std.fmt.bufPrint(&buf, "Cannot load session '{s}': {s}", .{ target, @errorName(err) }) catch "Failed to load session.";
@@ -808,6 +808,7 @@ const UiState = struct {
             self.ctx.sess.clear(gpa);
             gpa.free(self.ctx.sess.id);
             self.ctx.sess.id = id;
+            self.ctx.sess.needs_reload = false;
             if (self.ctx.ag.audit) |logger| logger.setContext(id, null);
             self.ctx.ag.usage = .{};
             self.ctx.ag.last_turn_prompt_tokens = 0;
@@ -1151,8 +1152,35 @@ const UiState = struct {
         }
     }
 
+    fn recoveryBlocked(self: *UiState, id: []const u8) !bool {
+        recovery.requireClear(self.ctx.io, self.ctx.sessions_dir, id) catch |err| {
+            var buf: [256]u8 = undefined;
+            const msg = if (err == error.RecoveryRequired)
+                try std.fmt.bufPrint(&buf, "Check effects before retrying: scoot recover show {s}", .{id})
+            else
+                @errorName(err);
+            try self.addBlock(.err, "Recovery", msg);
+            return true;
+        };
+        return false;
+    }
+
+    fn currentSessionBlocked(self: *UiState) !bool {
+        const sess = self.ctx.sess;
+        if (try self.recoveryBlocked(sess.id)) {
+            sess.needs_reload = true;
+            return true;
+        }
+        if (!sess.needs_reload) return false;
+        var buf: [256]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "Session interrupted. Use /resume {s} after recovery or start a new session.", .{sess.id});
+        try self.addBlock(.err, "Recovery", msg);
+        return true;
+    }
+
     fn submitPrompt(self: *UiState, prompt: []const u8) !void {
         const gpa = self.ctx.gpa;
+        if (try self.currentSessionBlocked()) return;
         try self.addBlock(.user, "You", prompt);
         try self.ctx.sess.append(gpa, .user, prompt);
         self.busy = true;
@@ -1172,6 +1200,7 @@ const UiState = struct {
             else
                 std.fmt.bufPrint(&buf, "Error: {s}", .{@errorName(err)}) catch @errorName(err);
             try self.addBlock(.err, "Error", msg);
+            _ = try self.currentSessionBlocked();
             self.status = "Ready  ·  Enter send  ·  Ctrl-T think  ·  /help commands";
             return;
         };
@@ -1180,7 +1209,10 @@ const UiState = struct {
         self.busy = false;
         self.finishActiveReasoning();
         self.active_assistant_idx = null;
-        self.ctx.sess.persist(self.ctx.io, self.ctx.sessions_dir) catch {};
+        self.ctx.sess.persist(self.ctx.io, self.ctx.sessions_dir) catch |err| {
+            try self.addBlock(.err, "Session save failed", @errorName(err));
+            _ = try self.currentSessionBlocked();
+        };
         self.status = "Ready  ·  Enter send  ·  PgUp/PgDn scroll  ·  Ctrl-T think  ·  /help commands";
     }
 

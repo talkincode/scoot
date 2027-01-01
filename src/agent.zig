@@ -11,10 +11,12 @@ const compressor = @import("compressor.zig");
 const tools = @import("tools/tools.zig");
 const audit = @import("audit.zig");
 const policy = @import("policy.zig");
+const ToolProfile = @import("config.zig").ToolProfile;
 const pathsafe = @import("paths.zig");
 const jsonio = @import("jsonio.zig");
 const obs = @import("obs.zig");
 const output_log = @import("output_log.zig");
+const recovery = @import("recovery.zig");
 const secret = @import("secret.zig");
 const vault_mod = @import("vault.zig");
 
@@ -30,6 +32,11 @@ pub const system_prompt =
     \\- file_edit requires `old` to match exactly once; read the file first if unsure.
     \\- For bash, run non-interactive commands that exit cleanly.
     \\- When you have enough information, reply directly and concisely to the user.
+;
+
+const minimal_prompt =
+    \\You are Scoot, a terminal assistant. Use the provided tools when needed.
+    \\Check results, then answer directly and concisely.
 ;
 
 pub const BuiltinTool = enum {
@@ -56,7 +63,7 @@ pub const Event = union(enum) {
     reasoning_delta: struct { chunk: []const u8 },
     content_delta: struct { chunk: []const u8 },
     tool_start: struct { turn: u32, name: []const u8, arguments: []const u8 },
-    tool_result: struct { turn: u32, name: []const u8, output: []const u8, denied: bool },
+    tool_result: struct { turn: u32, name: []const u8, output: []const u8, denied: bool, receipt: ?recovery.Entry = null },
     final: struct { turn: u32, reply: []const u8 },
     usage: struct { turn: u32, turn_usage: llm.Usage, total_usage: llm.Usage },
     compacted: struct { turn: u32, used_bytes: usize },
@@ -210,6 +217,7 @@ const continuation_prompt = "Continue the cut-off answer exactly where it stoppe
 const Progress = struct {
     started: std.Io.Clock.Timestamp,
     turn: u32 = 0,
+    compactions: u32 = 0,
     history_limit: usize = 0,
     schema_bytes: usize = 0,
     schema_tokens: usize = 0,
@@ -240,18 +248,23 @@ const Progress = struct {
 
     fn messages(self: Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session, partial: []const u8) ![]const llm.Message {
         const history = sess.items();
+        // Only adapt Scoot's own prompt for the current request. An explicit
+        // profile change on resume must not rewrite the original transcript.
+        const minimal = ag.tool_profile == .minimal and history.len > 0 and history[0].role == .system and
+            std.mem.eql(u8, history[0].content, system_prompt);
+        const footer = partial.len == 0 and showFooter(ag, sess);
+        if (!minimal and !footer and partial.len == 0) return history;
+
+        const request = try arena.alloc(llm.Message, history.len + @as(usize, if (partial.len > 0) 2 else 0));
+        @memcpy(request[0..history.len], history);
+        if (minimal) request[0].content = minimal_prompt;
         if (partial.len > 0) {
-            const request = try arena.alloc(llm.Message, history.len + 2);
-            @memcpy(request[0..history.len], history);
             request[history.len] = .{ .role = .assistant, .content = partial };
             request[history.len + 1] = .{ .role = .user, .content = continuation_prompt };
-            return request;
+        } else if (footer) {
+            const last = &request[request.len - 1];
+            last.content = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ last.content, try self.line(arena, ag, sess) });
         }
-        if (!showFooter(ag, sess)) return history;
-        const request = try arena.dupe(llm.Message, history);
-        const last = &request[request.len - 1];
-        const footer = try self.line(arena, ag, sess);
-        last.content = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ last.content, footer });
         return request;
     }
 };
@@ -262,7 +275,9 @@ pub const Agent = struct {
     complete_fn: CompleteFn,
     max_turns: u32 = 32,
     sessions_dir: ?[]const u8 = null,
+    cache_outputs: bool = true,
     budget_feedback: bool = true,
+    tool_profile: ToolProfile = .full,
     mcp_inline_limit: usize = 8,
     context_budget_bytes: usize = default_context_budget_bytes,
     /// Optional active model context window (tokens) for token-aware compaction.
@@ -352,6 +367,7 @@ pub const Agent = struct {
                     .io = self.io,
                 })) {
                     self.last_turn_prompt_tokens = 0;
+                    progress.compactions += 1;
                     self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
                 }
                 if (compressor.historyBytes(sess.items()) > limit) return error.ContextBudgetExceeded;
@@ -362,6 +378,12 @@ pub const Agent = struct {
     /// Runs the native tool-calling loop until the assistant produces a final
     /// response (with no tool calls) or `max_turns` is reached.
     pub fn run(self: *Agent, backing: std.mem.Allocator, sess: *session.Session) ![]const u8 {
+        if (sess.needs_reload) return error.SessionReloadRequired;
+        const recovering = sess.journal.recovering;
+        if (self.sessions_dir) |dir| {
+            if (!recovering) try recovery.requireClear(self.io, dir, sess.id);
+        }
+        errdefer sess.interrupt();
         var progress: Progress = .{ .started = .now(self.io, .awake) };
         var partial: std.ArrayList(u8) = .empty;
         defer partial.deinit(backing);
@@ -373,7 +395,7 @@ pub const Agent = struct {
             const arena = arena_state.allocator();
 
             progress.turn = turn + 1;
-            const tool_defs: []const llm.ToolDef = if (partial.items.len > 0) &.{} else try self.collectToolDefs(arena, progress.selected);
+            const tool_defs: []const llm.ToolDef = if (recovering or partial.items.len > 0) &.{} else try self.collectToolDefs(arena, progress.selected);
             try self.prepareContext(backing, sess, &progress, tool_defs, partial.items.len);
             const request = try progress.messages(arena, self, sess, partial.items);
             if (partial.items.len == 0) self.emitEvent(.{ .thinking = .{ .turn = turn + 1 } });
@@ -437,6 +459,7 @@ pub const Agent = struct {
                 return try backing.dupe(u8, answer);
             }
 
+            if (recovering) return error.UnexpectedToolCall;
             // A gateway may end a broken arguments stream with a normal stop.
             // Validate the whole batch before even the first side effect.
             for (completion.tool_calls) |tc| {
@@ -461,70 +484,98 @@ pub const Agent = struct {
                     .arguments = tc.arguments,
                 } });
 
-                const decision = self.guardTool(arena, tc.name, tc.arguments);
-                switch (decision) {
-                    .deny => |reason| {
-                        const msg = try std.fmt.allocPrint(arena, "[Denied] {s}", .{reason});
-                        if (self.audit) |lg| lg.log(.policy_deny, self.redacted(arena, msg)) catch {};
-                        self.emitEvent(.{ .tool_result = .{ .turn = turn + 1, .name = tc.name, .output = msg, .denied = true } });
-                        try sess.appendToolResult(backing, tc.id, msg);
-                        continue;
-                    },
-                    .allow => {},
-                }
-
-                // Interactive confirmation in `.confirm` mode for mutating/external actions.
-                if (self.policy_mode == .confirm and !self.session_auto_approve and self.needsConfirmation(tc.name, tc.arguments)) {
+                var denied: ?[]const u8 = switch (self.guardTool(arena, tc.name, tc.arguments)) {
+                    .deny => |reason| try std.fmt.allocPrint(arena, "[Denied] {s}", .{reason}),
+                    .allow => null,
+                };
+                const operation = if (denied == null and std.mem.eql(u8, tc.name, "mcp_call"))
+                    (try parseToolArgs(McpArgs, arena, tc.arguments)).name
+                else
+                    tc.name;
+                if (denied == null and self.policy_mode == .confirm and !self.session_auto_approve and self.needsConfirmation(tc.name, tc.arguments)) {
                     if (self.confirm) |hook| {
-                        // Show the actual server/tool even when long arguments
-                        // precede its name in the catalog wrapper.
-                        const operation = if (std.mem.eql(u8, tc.name, "mcp_call"))
-                            (try parseToolArgs(McpArgs, arena, tc.arguments)).name
-                        else
-                            tc.name;
                         switch (hook.ask(operation, tc.arguments)) {
                             .allow_once => {},
                             .allow_session => self.session_auto_approve = true,
-                            .deny => {
-                                const msg = "[Denied by user] The user declined this tool call. Ask or try a safer approach.";
-                                if (self.audit) |lg| lg.log(.policy_deny, msg) catch {};
-                                self.emitEvent(.{ .tool_result = .{ .turn = turn + 1, .name = tc.name, .output = msg, .denied = true } });
-                                try sess.appendToolResult(backing, tc.id, msg);
-                                continue;
-                            },
+                            .deny => denied = "[Denied by user] The user declined this tool call. Ask or try a safer approach.",
                         }
                     }
                 }
 
-                const output = self.execTool(arena, sess, tc.name, tc.arguments, &progress) catch |err|
-                    try toolErrorText(arena, err);
+                const kind = std.meta.stringToEnum(BuiltinTool, tc.name);
+                var record: recovery.Entry = .{
+                    .session_id = sess.id,
+                    .turn = progress.turn,
+                    .tool = if (kind) |k| @tagName(k) else "other",
+                    .call_id = "redacted",
+                    .may_write = switch (kind orelse .mcp_call) {
+                        .bash, .file_write, .file_edit, .http_request, .mcp_call => true,
+                        else => false,
+                    },
+                    .total_tokens = self.usage.total_tokens,
+                    .compactions = progress.compactions,
+                };
+                if (denied != null) record.status = .denied;
+                if (self.sessions_dir) |dir| {
+                    const env = if (self.env) |map| try secret.collectSecretEnvValues(arena, map, self.secret_env_names) else &.{};
+                    record.call_id = recovery.identifier(tc.id, self.redact_secret_values, env);
+                    if (denied == null and std.mem.startsWith(u8, operation, "mcp__"))
+                        record.tool = recovery.identifier(operation, self.redact_secret_values, env);
+                    // Fail closed before dispatch if a durable intent cannot be written.
+                    try sess.journal.begin(self.io, dir, &record);
+                }
+                if (denied) |msg| {
+                    if (self.audit) |lg| lg.log(.policy_deny, self.redacted(arena, msg)) catch {};
+                    self.emitEvent(.{ .tool_result = .{ .turn = turn + 1, .name = tc.name, .output = msg, .denied = true, .receipt = record } });
+                    try sess.appendToolResult(backing, tc.id, msg);
+                    continue;
+                }
+
+                record.status = .returned;
+                const output = self.execTool(arena, sess, tc.name, tc.arguments, &progress, &record) catch |err| blk: {
+                    record.status = .@"error";
+                    break :blk try toolErrorText(arena, err);
+                };
+                record.bytes = output.len;
+                if (self.sessions_dir != null) try sess.journal.append(record);
                 if (self.audit) |lg| lg.log(.observation, self.redacted(arena, output)) catch {};
                 self.emitEvent(.{ .tool_result = .{
                     .turn = turn + 1,
                     .name = tc.name,
                     .output = output,
                     .denied = false,
+                    .receipt = record,
                 } });
                 try sess.appendToolResult(backing, tc.id, output);
             }
             if (sess.context.summary != old_summary) {
                 self.last_turn_prompt_tokens = 0;
+                progress.compactions += 1;
                 self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
             }
         }
         return error.MaxTurnsExceeded;
     }
 
+    fn profileIncludes(self: *const Agent, tool: BuiltinTool) bool {
+        if (self.tool_profile == .full) return true;
+        return switch (tool) {
+            .outline, .http_request => false,
+            // Keep local search when shell access is forbidden.
+            .grep, .glob => self.policy_mode == .readonly,
+            else => true,
+        };
+    }
+
     fn collectToolDefs(self: *const Agent, arena: std.mem.Allocator, selected: ?llm.ToolDef) ![]const llm.ToolDef {
         var list: std.ArrayList(llm.ToolDef) = .empty;
         for (builtin_tool_defs) |d| {
-            // In readonly mode, hide write/shell tools so the model doesn't waste turns trying them.
-            if (self.policy_mode == .readonly) {
-                if (std.mem.eql(u8, d.name, "bash") or
-                    std.mem.eql(u8, d.name, "file_write") or
-                    std.mem.eql(u8, d.name, "file_edit") or
-                    std.mem.eql(u8, d.name, "http_request")) continue;
-            }
+            const tool = std.meta.stringToEnum(BuiltinTool, d.name).?;
+            if (!self.profileIncludes(tool)) continue;
+            if (self.policy_mode == .readonly) switch (tool) {
+                .bash, .file_write, .file_edit, .http_request => continue,
+                else => {},
+            };
             try list.append(arena, d);
         }
         if (self.skills.len > 0) {
@@ -568,6 +619,7 @@ pub const Agent = struct {
             return .allow;
         }
         const bt = std.meta.stringToEnum(BuiltinTool, name) orelse return .{ .deny = "unknown tool" };
+        if (!self.profileIncludes(bt)) return .{ .deny = "disabled by minimal tool profile" };
         return switch (bt) {
             .bash => blk: {
                 const args = parseToolArgs(BashArgs, arena, input) catch break :blk .{ .deny = "invalid bash arguments" };
@@ -646,10 +698,10 @@ pub const Agent = struct {
         return policy.evaluateHttpUrl(args.url, self.policy_mode, self.block_internal_http);
     }
 
-    fn execTool(self: *Agent, arena: std.mem.Allocator, sess: *const session.Session, name: []const u8, input: []const u8, progress: *Progress) ![]const u8 {
+    fn execTool(self: *Agent, arena: std.mem.Allocator, sess: *const session.Session, name: []const u8, input: []const u8, progress: *Progress, record: *recovery.Entry) ![]const u8 {
         const log: output_log.Log = .{
             .io = self.io,
-            .sessions_dir = self.sessions_dir,
+            .sessions_dir = if (self.cache_outputs) self.sessions_dir else null,
             .session_id = sess.id,
             .secrets = self.redact_secret_values,
             .env = self.env,
@@ -668,6 +720,7 @@ pub const Agent = struct {
                     .timeout_ms = self.tool_timeout_ms,
                     .environ_map = environ_map,
                 });
+                if (res.timed_out) record.status = .@"error" else record.code = res.exit_code;
                 break :blk try log.format(arena, res);
             },
             .file_read => blk: {
@@ -724,6 +777,7 @@ pub const Agent = struct {
                     .ca_file = self.ca_file,
                     .extra_headers = hdrs.items,
                 });
+                record.code = resp.status;
                 const formatted = try formatHttp(arena, args.url, resp);
                 break :blk try log.previewText(arena, formatted, 2500);
             },
