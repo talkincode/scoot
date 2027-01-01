@@ -105,6 +105,10 @@ jobs:
           - asset: linux-arm64
             target: aarch64-linux-musl
             check_static: true
+          - asset: linux-armv7
+            target: thumb-linux-musleabihf
+            cpu: cortex_a7
+            check_static: true
           - asset: macos-arm64
             target: aarch64-macos
             check_static: false
@@ -123,7 +127,9 @@ jobs:
       - name: Check ReleaseSmall size and static linkage
         run: |
           set -euo pipefail
-          zig build -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }}
+          args=(-Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }})
+          if [ -n "${{ matrix.cpu }}" ]; then args+=("-Dcpu=${{ matrix.cpu }}"); fi
+          zig build "${args[@]}"
           sz=$(stat -c%s zig-out/bin/scoot)
           echo "${{ matrix.asset }} size: ${sz} bytes"
           limit=1048576

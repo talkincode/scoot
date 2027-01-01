@@ -25,7 +25,7 @@ jobs:
             target: aarch64-linux-musl
             cpu: ""
           - asset: linux-armv7
-            target: arm-linux-musleabihf
+            target: thumb-linux-musleabihf
             cpu: cortex_a7
           - asset: macos-amd64
             target: x86_64-macos
@@ -63,9 +63,12 @@ jobs:
           echo "${{ matrix.asset }} size: ${sz} bytes"
           limit=1048576
           case "${{ matrix.asset }}" in
-            linux-amd64|linux-arm64) limit=1000000 ;;
+            linux-*)
+              limit=1000000
+              file zig-out/bin/scoot | grep -q "statically linked"
+              ;;
           esac
-          if [ "${{ matrix.asset }}" != "linux-armv7" ] && [ "$sz" -gt "$limit" ]; then
+          if [ "$sz" -gt "$limit" ]; then
             echo "::error::${{ matrix.asset }} binary exceeds ${limit} bytes (${sz} bytes)"
             exit 1
           fi

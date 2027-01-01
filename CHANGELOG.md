@@ -14,25 +14,29 @@ heading when cutting a release.
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
 ### Added
 
-- Added opt-in, ID-linked questions, bounded progress notices and early session IDs for hosts. Interactive failures include journal status.
-- Added single-task manual skills, multiline paste and redacted command failure summaries in the TUI.
-- Added snapshot budgets and explicit partial coverage to Git review, plus paired binary comparisons to the local evaluation runner.
+- Build an Android ARM64 PIE with the NDK. The CLI now keeps the last complete session if saving fails and returns exit code 3 for an unsaved reply. ([#208](https://github.com/talkincode/scoot/pull/208))
+- Continue incomplete replies within a retry limit. Recall clipped tool output and keep pinned messages and summaries across context compaction. ([#209](https://github.com/talkincode/scoot/pull/209))
+- Inspect interrupted tool runs with `scoot recover` without replaying actions. Select the `minimal` tool profile or enable metadata events in `serve`. ([#210](https://github.com/talkincode/scoot/pull/210))
+- Discover MCP tools on demand, retry transient model errors within the original deadline, and retain redacted previews of large command outputs. ([#212](https://github.com/talkincode/scoot/pull/212))
+- Limit task duration and total tokens, fork completed sessions under new IDs, and compare tool profiles on paired file tasks. ([#213](https://github.com/talkincode/scoot/pull/213))
+- Page through long session history with `recall`. Enable link-time optimization for stripped Linux musl builds and reject malformed or ambiguous model replies before running tools. ([#214](https://github.com/talkincode/scoot/pull/214))
+- Validate tool receipts when loading or saving sessions. Handle multiline SSE events, adapt to gateways that reject `stream_options`, and report usage and cache coverage. ([#215](https://github.com/talkincode/scoot/pull/215))
+- Opt into project instructions in trusted directories, add guidance between tool batches with `/steer`, and review working tree changes with `scripts/scoot_review.py`. ([#216](https://github.com/talkincode/scoot/pull/216))
+- Enable ID-linked questions, progress notices and early session IDs in hosts. Interactive failures report whether recovery is required. The TUI adds multiline paste, manual skills and redacted failure summaries. Git review reports skipped files when snapshot limits apply. The evaluation runner can compare two binaries. ([#217](https://github.com/talkincode/scoot/pull/217))
 
 ### Fixed
 
-- Blocked tool batches on structured refusals and made running terminal tasks interruptible with Ctrl-C.
-- Refreshed skill lists on resume, kept budget notes stable across steering, and protected active goals under context pressure. Recognized additional context overflow codes and empty streaming keepalives.
+- Match streamed tool calls by ID, stop timed-out shell process groups, and isolate concurrent session turns. `scoot -c` now continues sessions in the current physical directory. ([#211](https://github.com/talkincode/scoot/pull/211))
+- Cancel running terminal tasks with Ctrl-C and block whole tool batches on structured refusals. Refresh skills on resume, keep budget hints across steering, protect current goals under context pressure, and handle more window errors and empty streaming frames. ([#217](https://github.com/talkincode/scoot/pull/217))
 
 ### Changed
 
-- Migrated the repository from `scootship/scoot` to the
-  [`talkincode`](https://github.com/talkincode) organization
-  ([`talkincode/scoot`](https://github.com/talkincode/scoot)), moving Homebrew
-  publishing to `talkincode/homebrew-tap`, apt packaging to
-  `talkincode/apt-tap`, and updating `install.sh`, the release workflow, and
-  release notes footer accordingly.
+- Moved the repository and package feeds to `talkincode`. Homebrew users can install `talkincode/tap/scoot`. The new apt repository is `https://talkincode.github.io/apt-tap`. ([#207](https://github.com/talkincode/scoot/pull/207))
+- Linux ARMv7 packages and images now use Thumb-2 with the existing Cortex-A7 hard-float ABI. All three Linux release targets must pass the 1,000,000-byte static binary check.
 
 ## [0.10.1] - 2026-12-09
 
@@ -536,7 +540,8 @@ First feature release since `v0.0.2` (which only carried release-workflow plumbi
 
 - Polished homepage/license metadata, infographic, bilingual user guide (#6, #19, #36)
 
-[Unreleased]: https://github.com/talkincode/scoot/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/talkincode/scoot/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/talkincode/scoot/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/talkincode/scoot/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/talkincode/scoot/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/talkincode/scoot/compare/v0.9.1...v0.9.2
