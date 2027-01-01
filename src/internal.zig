@@ -14,6 +14,7 @@ pub const llm = @import("llm.zig");
 pub const tools = @import("tools/tools.zig");
 pub const skill = @import("skill.zig");
 pub const session = @import("session.zig");
+pub const recovery = @import("recovery.zig");
 pub const compressor = @import("compressor.zig");
 pub const agent = @import("agent.zig");
 pub const obs = @import("obs.zig");

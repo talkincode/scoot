@@ -240,6 +240,62 @@ class AgentTests(unittest.TestCase):
         self.assertIn("obsolete text", results(self.requests[1])[-1])
         self.assertIn("turn=2/32", results(self.requests[2])[-1])
 
+    def test_minimal_profile_and_full_override(self):
+        self.submit(answer("full"))
+        full = self.requests[0]
+        self.config('[agent]\ntool_profile="minimal"\n')
+        self.submit(batch(call("grep", pattern="x"), call("glob", pattern="*"),
+                          call("outline", path="file"), call("http_request", url="invalid")),
+                    answer("ok"))
+        small = self.requests[0]
+        self.assertEqual(names(full) - names(small), {"grep", "glob", "outline", "http_request"})
+        self.assertLessEqual({"bash", "file_read", "file_write", "file_edit", "recall",
+                              "context_status", "context_pin", "context_compact"}, names(small))
+        self.assertTrue(all("disabled by minimal" in msg for msg in results(self.requests[-1])))
+        self.assertLess(len(small["messages"][0]["content"]), len(full["messages"][0]["content"]))
+        self.assertEqual(self.archive()[0]["content"], full["messages"][0]["content"])
+        self.base.extend(["--tool-profile", "full"])
+        self.submit(answer("restored"))
+        self.assertEqual(names(self.requests[0]), names(full))
+        self.assertEqual(self.requests[0]["messages"][0], full["messages"][0])
+
+    def test_minimal_profile_respects_readonly_and_mcp(self):
+        self.mcp(1)
+        self.base.extend(["--tool-profile", "minimal"])
+        self.submit(answer("ok"))
+        self.assertIn("mcp__demo0__add", names(self.requests[0]))
+        (self.root / "input.txt").write_text("found this\n")
+        self.submit(batch(call("grep", pattern="found", path="input.txt"),
+                          call("bash", command="touch unexpected")), answer("ok"), readonly=True)
+        tools = names(self.requests[0])
+        self.assertLessEqual({"grep", "glob", "file_read"}, tools)
+        self.assertFalse({"bash", "file_write", "file_edit", "outline", "http_request"} & tools)
+        self.assertFalse(any(t.startswith("mcp") for t in tools))
+        found, denied = results(self.requests[-1])
+        self.assertIn("found this", found)
+        self.assertIn("[Denied]", denied)
+        self.assertFalse((self.root / "unexpected").exists())
+
+    def test_serve_forwards_profile_and_readonly(self):
+        self.model.requests, self.model.script = [], [answer("ok")]
+        p = subprocess.run(self.base + ["--tool-profile", "minimal", "--readonly", "serve"],
+                           cwd=self.root, env=self.env, text=True, capture_output=True, timeout=15,
+                           input='{"method":"run","params":{"goal":"probe"}}\n')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(json.loads(p.stdout)["ok"])
+        tools = names(self.model.requests[0])
+        self.assertIn("grep", tools)
+        self.assertFalse({"outline", "file_write", "bash"} & tools)
+
+    def test_invalid_tool_profile(self):
+        for args in (["--tool-profile"], ["--tool-profile", "invalid"]):
+            p = subprocess.run(self.base + args, cwd=self.root, env=self.env, capture_output=True,
+                               text=True, timeout=5)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("full or minimal", p.stdout + p.stderr)
+        self.config('[agent]\ntool_profile="invalid"\n')
+        self.submit(error="agent.tool_profile")
+
     def mcp(self, count, inline_limit=8, window=8192):
         fixture = Path(__file__).resolve().with_name("mcp_fixture.py")
         self.config(f"[mcp]\ninline_limit={inline_limit}\n" + "".join(

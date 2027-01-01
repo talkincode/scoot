@@ -18,6 +18,8 @@ pub const Options = struct {
     env: *const std.process.Environ.Map,
     scoot_home: ?[]const u8 = null,
     config_file: ?[]const u8 = null,
+    tool_profile: ?config.ToolProfile = null,
+    readonly: bool = false,
 };
 
 pub const RunResult = struct {
@@ -29,6 +31,7 @@ pub const RunOptions = struct {
     result_allocator: ?std.mem.Allocator = null,
     max_retries: u32 = 0,
     event_sink: ?*const agent.EventSink = null,
+    stream: ?bool = null,
 };
 
 const RuntimeState = struct {
@@ -104,11 +107,13 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
 
     state.agent_template = agent.Agent.initClient(&state.client);
     state.agent_template.max_turns = cfg.agent.max_turns;
-    state.agent_template.sessions_dir = if (cfg.tools.cache_outputs) cfg.dirs.sessions_dir else null;
+    state.agent_template.tool_profile = options.tool_profile orelse try cfg.agent.toolProfile();
+    state.agent_template.sessions_dir = cfg.dirs.sessions_dir;
+    state.agent_template.cache_outputs = cfg.tools.cache_outputs;
     state.agent_template.budget_feedback = cfg.agent.budget_feedback;
     state.agent_template.mcp_inline_limit = cfg.mcp.inline_limit;
     state.agent_template.tool_timeout_ms = cfg.tools.timeout_ms;
-    state.agent_template.policy_mode = policy.Mode.fromString(cfg.tools.policy);
+    state.agent_template.policy_mode = if (options.readonly) .readonly else policy.Mode.fromString(cfg.tools.policy);
     state.agent_template.ca_file = cfg.backend.ca_file;
     state.agent_template.env = options.env;
     state.agent_template.secret_env_names = try cfg.secretEnvNames(arena);
@@ -162,19 +167,19 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     var ag = state.agent_template;
     ag.skills = refs;
     ag.events = options.event_sink;
-    ag.stream = options.event_sink != null;
+    ag.stream = options.stream orelse (options.event_sink != null);
 
     var attempt: u32 = 0;
     const reply = while (true) {
         if (ag.run(arena, &sess)) |r| break r else |err| {
-            if (attempt < options.max_retries and err == error.BackendError) {
+            if (!sess.needs_reload and attempt < options.max_retries and err == error.BackendError) {
                 attempt += 1;
                 continue;
             }
             return err;
         }
     };
-    sess.persist(state.io, state.dirs.sessions_dir) catch {};
+    try sess.persist(state.io, state.dirs.sessions_dir);
 
     return .{
         .session_id = try result_allocator.dupe(u8, sid),

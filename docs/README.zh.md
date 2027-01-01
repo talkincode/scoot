@@ -55,6 +55,25 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 工具执行后，下一次模型请求会附带轮次、耗时和上下文占用估算。在 `[agent]` 下设置 `budget_feedback = false` 可关闭自动提示。模型仍可通过 `context_status` 查询状态，使用 `context_pin` 固定最多 4 组消息（合计 4,096 字节，序号 0 清空），或用 `context_compact` 提交至多 2,048 字节的摘要。压缩后仍可用 `recall` 查看原始会话记录。必须保留的消息超出预算时会返回 `ContextBudgetExceeded`。
 
+### 恢复中断的工具调用
+
+如果工具启动后 Scoot 意外退出，先运行 `scoot recover list`，再用 `scoot recover show <id>` 查看每次调用的 JSON 记录。两条命令都可离线运行。**`unknown` 表示缺少回执，操作可能已经执行。** 重试前请先核对文件或外部服务的实际状态。`returned` 表示工具已返回，可查看 `code` 字段中的 Shell 退出码或 HTTP 状态码。`error` 表示工具报错，`denied` 表示调用被拦截。
+
+核实后选择一种处理方式。会话运行时持有文件锁，需等锁释放后才能处理。
+
+- `scoot --recover <id> -e "已确认文件只写入了一次，请总结剩余工作。"` 将你的说明、最近至多 12 次调用的摘要和已保存的会话历史交给模型。本轮禁用工具，首次对话中断时也能使用。
+- `scoot recover ack <id>` 离线清除调用记录，保留已保存的会话和已产生的操作结果。
+
+Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pending`（权限 0600，上限 1 MiB），返回后再写回执。记录不含提示词、参数和工具输出。关闭审计或输出缓存后仍会记录。如果写入调用记录失败，本次工具调用不会执行。处理完中断记录前，无法正常续聊该会话。完整会话的 `.jsonl` 文件原子保存成功后，Scoot 会清除中断记录。
+
+### 可选的精简工具配置
+
+使用 `--tool-profile minimal` 或在 `[agent]` 中设置 `tool_profile = "minimal"`，可缩短默认系统提示并减少内置工具。精简模式禁用 `outline` 和 `http_request`，非只读模式下还会禁用 `grep` 和 `glob`。原有权限、技能和 MCP 配置继续生效。要限制写入和 Shell 访问，请使用 `--readonly`。默认配置为 `full`，可用 `--tool-profile full` 临时恢复。
+
+### 可选进度事件
+
+本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收 `usage`、`compacted` 和 `tool_result` 事件。事件只包含计数和工具回执，省略工具参数、输出和模型文本。省略 `events` 时仍然每次请求只返回一行。
+
 ## 多模型配置与切换
 
 在 `~/.scoot/config.toml` 中通过 `[[models]]` 配置多个模型/服务商，支持在 TUI/REPL 中用 `/model` 实时切换，或在 CLI 用 `-m <别名>` 指定：
@@ -130,9 +149,10 @@ env = [{ name = "GITHUB_PERSONAL_ACCESS_TOKEN", value_vault = "github_token" }]
 # 单元测试
 zig build test
 
-# 离线 Agent 和 MCP 回归测试
+# 离线 Agent、MCP 和中断恢复回归测试
 zig build -Doptimize=ReleaseSmall
 python3 eval/agent_smoke.py
+python3 eval/recovery_smoke.py
 
 # 全量隔离端到端评估（含 <1 MB 纯静态体积门禁 + 实时 LLM + MCP + Vault + TUI）
 make eval

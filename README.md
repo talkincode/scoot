@@ -55,6 +55,25 @@ Clipped tool output can include a `[recall output_id=…]` marker. The model can
 
 After tools run, the next model request includes the turn count, elapsed time and estimated context use. Set `budget_feedback = false` in `[agent]` to hide this automatic note. The model can still call `context_status`, pin up to four message groups with `context_pin` (4,096 bytes total, sequence 0 clears pins), or summarize older turns with `context_compact` (up to 2,048 bytes). Compaction preserves the original archive for `recall`. A context limit too small for required messages raises `ContextBudgetExceeded`.
 
+### Recover an interrupted tool run
+
+If Scoot stops after starting a tool, run `scoot recover list`, then `scoot recover show <id>` to inspect one JSON line per call. Both work offline. Check the files or external service before retrying any operation. **`unknown` means the tool may have run without leaving a receipt.** `returned` means the tool returned a result. Check `code` for a shell exit code or HTTP status. `error` indicates a tool error and `denied` means execution was blocked.
+
+After verification, choose one action for that session. A running process holds a lock that prevents both actions.
+
+- `scoot --recover <id> -e "I verified the file was written once. Summarize what remains."` sends your note, a summary of up to 12 recent calls and any saved history to the model. Tools are disabled for this reply. This works even if the first turn was interrupted.
+- `scoot recover ack <id>` discards the receipts offline. It leaves the saved conversation and any side effects in place.
+
+Scoot syncs call metadata before dispatch and records results in `state/sessions/<id>.pending` (0600, up to 1 MiB). The journal excludes prompts, arguments and tool output. It remains active when auditing and output caching are disabled. If Scoot cannot record a call, it blocks that call. Normal resume for that ID is blocked until recovery or acknowledgment. Scoot clears the journal after atomically saving a completed `.jsonl` transcript.
+
+### Optional tool profile
+
+Use `--tool-profile minimal` or set `tool_profile = "minimal"` under `[agent]` for a shorter default system prompt and fewer built-in tools. This disables `outline` and `http_request`, plus `grep` and `glob` outside readonly mode. Existing permissions, skills and MCP settings still apply. Use `--readonly` to restrict writes and shell access. The default is `full`, which you can restore per run with `--tool-profile full`.
+
+### Optional progress events
+
+For a local client using `scoot serve`, send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to receive newline-delimited `usage`, `compacted` and `tool_result` events before the usual final response. The events contain counts and tool receipts only. They omit arguments, tool output and model text. Omit `events` for one response per request.
+
 ## Multi-Model Profiles
 
 Define multiple backends/models in `~/.scoot/config.toml` and switch live with `/model` (TUI/REPL) or `-m <name>` (CLI):
@@ -128,9 +147,10 @@ env = [{ name = "GITHUB_PERSONAL_ACCESS_TOKEN", value_vault = "github_token" }]
 # Zig unit tests
 zig build test
 
-# Offline agent and MCP regression tests
+# Offline agent, MCP and recovery regression tests
 zig build -Doptimize=ReleaseSmall
 python3 eval/agent_smoke.py
+python3 eval/recovery_smoke.py
 
 # Full hermetic E2E evaluation (size gate + live LLM + MCP + Vault + PTY TUI)
 make eval

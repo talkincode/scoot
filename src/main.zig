@@ -23,6 +23,9 @@ const usage =
     \\  skills                  list discovered local skills
     \\  sessions [list]         list saved sessions
     \\  session show <id>       print one session transcript as JSONL
+    \\  recover [list]          list sessions with unfinished tool runs
+    \\  recover show <id>       inspect tool receipts as JSONL, verify unknown effects
+    \\  recover ack <id>        discard receipts after verifying effects (offline)
     \\  audit show <id>         print audit events for one session as JSONL
     \\  config                  print resolved config
     \\  doctor                  check config, paths, token source, and skills
@@ -35,9 +38,11 @@ const usage =
     \\  -e, --eval <prompt>     explicit one-shot prompt
     \\  -c, --continue          resume the most recent session
     \\  --resume <id>           resume a specific session id
+    \\  --recover <id>          reconcile an interrupted run with a prompt, tools off
     \\  -y, --yolo              auto-approve all tool calls (unrestricted mode)
     \\  --readonly              read-only mode (no shell, writes, or network)
     \\  --policy <mode>         confirm | guarded | readonly | yolo | unrestricted
+    \\  --tool-profile <name>   full (default) | minimal
     \\  -m, --model <name>      select configured model profile (name/#) or override model ID
     \\  --base-url <url>        override backend base URL
     \\  --context-window <int>  set model context window size in tokens (e.g. 65536)
@@ -74,6 +79,7 @@ const Command = union(enum) {
     skills,
     sessions_list,
     session_show: []const u8,
+    recover: struct { id: ?[]const u8 = null, ack: bool = false },
     audit_show: []const u8,
     config,
     doctor,
@@ -88,7 +94,9 @@ const CliOpts = struct {
     prompt: ?[]const u8 = null,
     continue_last: bool = false,
     resume_id: ?[]const u8 = null,
+    recover_id: ?[]const u8 = null,
     policy_override: ?[]const u8 = null,
+    tool_profile_override: ?scoot.config.ToolProfile = null,
     model_override: ?[]const u8 = null,
     base_url_override: ?[]const u8 = null,
     context_window_override: ?u32 = null,
@@ -146,6 +154,10 @@ pub fn main(init: std.process.Init) !void {
 
     var load_report: scoot.config.LoadReport = .{};
     var cfg = scoot.config.Config.loadFromDirs(arena, io, dirs, &load_report) catch |err| switch (err) {
+        error.InvalidToolProfile => {
+            try err_out.writeAll("error: agent.tool_profile must be full or minimal\n");
+            die(err_out, 1);
+        },
         error.InvalidConfig => {
             if (load_report.toml_diag) |d| {
                 try err_out.print("error: invalid TOML in {s}:{d}:{d}\n", .{ dirs.config_toml_file, d.line, d.col });
@@ -172,6 +184,7 @@ pub fn main(init: std.process.Init) !void {
     if (opts.reasoning_effort_override) |re| cfg.backend.reasoning_effort = re;
     if (opts.no_thinking) cfg.backend.enable_thinking = false;
     if (opts.policy_override) |p| cfg.tools.policy = p;
+    if (opts.tool_profile_override) |profile| cfg.agent.tool_profile = @tagName(profile);
 
     try cfg.dirs.ensure(io);
 
@@ -193,6 +206,7 @@ pub fn main(init: std.process.Init) !void {
                 try out.writeByte('\n');
             }
             try out.print("policy:   {s}\n", .{cfg.tools.policy});
+            try out.print("tool_profile: {s}\n", .{cfg.agent.tool_profile});
             try out.print("mcp:      {d} server(s)\n", .{cfg.mcp.servers.len});
             return;
         },
@@ -230,6 +244,23 @@ pub fn main(init: std.process.Init) !void {
                 die(err_out, 1);
             };
             try scoot.session.writeMessagesJsonl(out, loaded.messages);
+            return;
+        },
+        .recover => |action| {
+            const dir = cfg.dirs.sessions_dir;
+            const id = action.id orelse return scoot.recovery.list(io, dir, out);
+            var journal: scoot.recovery.Journal = .{};
+            defer journal.close();
+            const items = journal.read(arena, io, dir, id, if (action.ack) .ack else .inspect) catch |err| {
+                try err_out.print("error: {s}\n", .{@errorName(err)});
+                die(err_out, 1);
+            };
+            if (action.ack) {
+                try journal.remove(dir, id);
+                try out.writeAll("Acknowledged. Completed transcript unchanged.\n");
+            } else {
+                for (items) |item| try out.print("{f}\n", .{std.json.fmt(item, .{})});
+            }
             return;
         },
         .audit_show => |id| {
@@ -275,6 +306,10 @@ pub fn main(init: std.process.Init) !void {
         if (trimmed.len > 0) piped_stdin = trimmed;
     }
 
+    if (opts.recover_id != null and piped_stdin == null and std.mem.trim(u8, opts.prompt orelse "", " \t\r\n").len == 0) {
+        try err_out.writeAll("error: --recover needs a prompt describing what you verified\n");
+        die(err_out, 2);
+    }
     if (opts.prompt != null or piped_stdin != null) {
         const goal = try combinePromptAndStdin(arena, opts.prompt, piped_stdin);
         runOneShot(out, err_out, gpa, arena, io, env, cfg, opts, goal, stdout_is_tty) catch |err| switch (err) {
@@ -312,6 +347,10 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
             opts.prompt = args[i];
         } else if (eql(arg, "-c") or eql(arg, "--continue")) {
             opts.continue_last = true;
+        } else if (eql(arg, "--recover")) {
+            i += 1;
+            if (i >= args.len or opts.recover_id != null) return error.ExitUsage;
+            opts.recover_id = args[i];
         } else if (eql(arg, "--resume")) {
             i += 1;
             if (i >= args.len) {
@@ -327,6 +366,13 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
             i += 1;
             if (i >= args.len) return error.ExitUsage;
             opts.policy_override = args[i];
+        } else if (eql(arg, "--tool-profile")) {
+            i += 1;
+            opts.tool_profile_override = if (i < args.len) std.meta.stringToEnum(scoot.config.ToolProfile, args[i]) else null;
+            if (opts.tool_profile_override == null) {
+                try out.writeAll("error: --tool-profile requires full or minimal\n");
+                return error.ExitUsage;
+            }
         } else if (eql(arg, "-m") or eql(arg, "--model")) {
             i += 1;
             if (i >= args.len) return error.ExitUsage;
@@ -432,6 +478,20 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
                 opts.cmd = .setup;
             } else if (eql(arg, "serve")) {
                 opts.cmd = .serve;
+            } else if (eql(arg, "recover")) {
+                if (i + 1 == args.len or eql(args[i + 1], "list")) {
+                    if (i + 1 < args.len) i += 1;
+                    opts.cmd = .{ .recover = .{} };
+                } else {
+                    i += 1;
+                    const ack = eql(args[i], "ack");
+                    if ((!ack and !eql(args[i], "show")) or i + 1 >= args.len) {
+                        try out.writeAll("error: usage: scoot recover list | show <id> | ack <id>\n");
+                        return error.ExitUsage;
+                    }
+                    i += 1;
+                    opts.cmd = .{ .recover = .{ .id = args[i], .ack = ack } };
+                }
             } else if (eql(arg, "sessions")) {
                 if (i + 1 < args.len and eql(args[i + 1], "list")) i += 1;
                 opts.cmd = .sessions_list;
@@ -474,6 +534,10 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
     if (opts.prompt == null and positional.items.len > 0) {
         opts.prompt = try std.mem.join(arena, " ", positional.items);
     }
+    if (opts.recover_id != null and (opts.resume_id != null or opts.continue_last or opts.cmd != .auto))
+        return error.ExitUsage;
+    if (opts.cmd == .recover and (opts.prompt != null or opts.resume_id != null or opts.continue_last))
+        return error.ExitUsage;
     return opts;
 }
 
@@ -498,12 +562,24 @@ fn prepareSession(
     // Validate an explicit binding before resolving credentials or starting MCP.
     var sess_id: []const u8 = undefined;
     var loaded_msgs: ?[]scoot.llm.Message = null;
-    if (opts.resume_id) |rid| {
+    var journal: scoot.recovery.Journal = .{};
+    errdefer journal.close();
+    var note: ?[]const u8 = null;
+    if (opts.recover_id) |rid| {
+        const rows = try journal.read(arena, io, cfg.dirs.sessions_dir, rid, .recover);
+        note = try scoot.recovery.summarize(arena, rows);
+        if (scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, rid)) |loaded| {
+            loaded_msgs = loaded.messages;
+        } else |err| if (err != error.SessionNotFound) return err;
+        sess_id = try gpa.dupe(u8, rid);
+    } else if (opts.resume_id) |rid| {
+        try scoot.recovery.requireClear(io, cfg.dirs.sessions_dir, rid);
         const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, rid);
         sess_id = try gpa.dupe(u8, loaded.id);
         loaded_msgs = loaded.messages;
     } else if (opts.continue_last) {
         if (try scoot.session.latestSessionId(arena, io, cfg.dirs.sessions_dir)) |latest| {
+            try scoot.recovery.requireClear(io, cfg.dirs.sessions_dir, latest);
             const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, latest);
             sess_id = try gpa.dupe(u8, loaded.id);
             loaded_msgs = loaded.messages;
@@ -538,7 +614,7 @@ fn prepareSession(
         .vault = v_ptr,
     });
     errdefer mcp_mgr.deinit();
-    try mcp_mgr.connectAll(cfg.mcp.servers);
+    if (note == null) try mcp_mgr.connectAll(cfg.mcp.servers);
 
     var sess = scoot.session.Session.init(sess_id);
     errdefer sess.deinit(gpa);
@@ -556,6 +632,10 @@ fn prepareSession(
         }
     }
 
+    if (note) |n| {
+        try sess.append(gpa, .assistant, n);
+        sess.journal = journal;
+    }
     return .{
         .client = client,
         .vault = v_ptr,
@@ -576,7 +656,9 @@ fn buildAgent(
 ) !scoot.agent.Agent {
     var ag = scoot.agent.Agent.initClient(&prep.client);
     ag.max_turns = cfg.agent.max_turns;
-    ag.sessions_dir = if (cfg.tools.cache_outputs) cfg.dirs.sessions_dir else null;
+    ag.tool_profile = try cfg.agent.toolProfile();
+    ag.sessions_dir = cfg.dirs.sessions_dir;
+    ag.cache_outputs = cfg.tools.cache_outputs;
     ag.budget_feedback = cfg.agent.budget_feedback;
     ag.mcp_inline_limit = cfg.mcp.inline_limit;
     ag.tool_timeout_ms = cfg.tools.timeout_ms;
@@ -660,6 +742,12 @@ const OneShotPrinter = struct {
     }
 };
 
+fn recoveryHint(err_out: *Io.Writer, io: Io, dir: []const u8, id: []const u8) !void {
+    scoot.recovery.requireClear(io, dir, id) catch |err| {
+        if (err == error.RecoveryRequired) try err_out.print("Check effects before retrying: scoot recover show {s}\n", .{id});
+    };
+}
+
 fn runOneShot(
     out: *Io.Writer,
     err_out: *Io.Writer,
@@ -672,7 +760,12 @@ fn runOneShot(
     goal: []const u8,
     stdout_is_tty: bool,
 ) !void {
-    var prep = try prepareSession(gpa, arena, io, env, cfg, opts, "cli");
+    var prep = prepareSession(gpa, arena, io, env, cfg, opts, "cli") catch |err| {
+        try err_out.print("error: {s}", .{@errorName(err)});
+        if (err == error.RecoveryRequired) try err_out.writeAll(" (inspect with scoot recover list and scoot recover show <id>)");
+        try err_out.writeByte('\n');
+        die(err_out, 1);
+    };
     defer {
         prep.audit_sink.close(io);
         prep.mcp_mgr.deinit();
@@ -706,6 +799,7 @@ fn runOneShot(
         const detail = prep.client.lastErrorBody();
         if (detail.len > 0) try err_out.print(": {s}", .{clipPreview(detail, 300)});
         try err_out.writeByte('\n');
+        try recoveryHint(err_out, io, cfg.dirs.sessions_dir, prep.sess.id);
         die(err_out, 1);
     };
     defer gpa.free(reply);
@@ -720,6 +814,7 @@ fn runOneShot(
     try out.flush();
     saved catch |err| {
         try err_out.print("error: SessionSaveFailed ({s})\n", .{@errorName(err)});
+        try recoveryHint(err_out, io, cfg.dirs.sessions_dir, prep.sess.id);
         return error.SessionSaveFailed;
     };
     if ((opts.show_usage or opts.trace) and ag.usage.has_usage) {
@@ -855,7 +950,9 @@ fn runLineRepl(
 
         const reply = ag.run(gpa, &prep.sess) catch |err| {
             try err_out.print("error: {s}\n", .{@errorName(err)});
+            try recoveryHint(err_out, io, cfg.dirs.sessions_dir, prep.sess.id);
             try err_out.flush();
+            if (prep.sess.needs_reload) return;
             continue;
         };
         defer gpa.free(reply);
@@ -865,7 +962,12 @@ fn runLineRepl(
             try out.print("{s}\n", .{reply});
         }
         try out.flush();
-        prep.sess.persist(io, cfg.dirs.sessions_dir) catch {};
+        prep.sess.persist(io, cfg.dirs.sessions_dir) catch |err| {
+            try err_out.print("error: SessionSaveFailed ({s})\n", .{@errorName(err)});
+            try recoveryHint(err_out, io, cfg.dirs.sessions_dir, prep.sess.id);
+            try err_out.flush();
+            if (prep.sess.needs_reload) return;
+        };
     }
 }
 
@@ -1257,6 +1359,21 @@ fn runSchedulerLoop(
     }
 }
 
+// Opt-in progress rows are metadata only. Never serialize a raw Event:
+// tool arguments, outputs, deltas and reasoning belong to the core loop.
+fn serveEvent(ctx: *anyopaque, ev: scoot.agent.Event) void {
+    const out: *Io.Writer = @ptrCast(@alignCast(ctx));
+    switch (ev) {
+        .usage => |u| out.print("{{\"event\":\"usage\",\"turn\":{d},\"prompt\":{d},\"completion\":{d},\"cached\":{d},\"total\":{d}}}\n", .{
+            u.turn, u.turn_usage.prompt_tokens, u.turn_usage.completion_tokens, u.turn_usage.cached_tokens, u.total_usage.total_tokens,
+        }) catch return,
+        .compacted => |c| out.print("{{\"event\":\"compacted\",\"turn\":{d},\"used_bytes\":{d}}}\n", .{ c.turn, c.used_bytes }) catch return,
+        .tool_result => |r| out.print("{{\"event\":\"tool_result\",\"receipt\":{f}}}\n", .{std.json.fmt(r.receipt orelse return, .{})}) catch return,
+        else => return,
+    }
+    out.flush() catch {};
+}
+
 fn runServe(
     out: *Io.Writer,
     err_out: *Io.Writer,
@@ -1266,7 +1383,12 @@ fn runServe(
     cfg: scoot.config.Config,
     scoot_home: ?[]const u8,
 ) !void {
-    const rt = scoot.api.start(gpa, io, .{ .env = env, .scoot_home = scoot_home }) catch |err| {
+    const rt = scoot.api.start(gpa, io, .{
+        .env = env,
+        .scoot_home = scoot_home,
+        .tool_profile = try cfg.agent.toolProfile(),
+        .readonly = eql(cfg.tools.policy, "readonly"),
+    }) catch |err| {
         try err_out.print("error: serve start failed: {s}\n", .{@errorName(err)});
         die(err_out, 1);
     };
@@ -1294,9 +1416,16 @@ fn runServe(
                 (if (p == .object) (if (p.object.get("goal")) |g| (if (g == .string) g.string else null) else null) else null)
             else
                 null;
+            const events = if (req.params) |p| (if (p == .object) p.object.get("events") else null) else null;
+            const sink = scoot.agent.EventSink{ .ctx = out, .emitFn = serveEvent };
             if (goal == null) {
                 try out.writeAll("{\"ok\":false,\"error\":\"missing_goal\"}\n");
-            } else if (scoot.api.runDetailedWithOptions(rt, goal.?, .{ .result_allocator = ra })) |res| {
+            } else if (scoot.api.runDetailedWithOptions(rt, goal.?, .{
+                .result_allocator = ra,
+                // Progress metadata needs no SSE support from the backend.
+                .stream = false,
+                .event_sink = if (events != null and events.? == .bool and events.?.bool) &sink else null,
+            })) |res| {
                 try out.writeAll("{\"ok\":true,\"session_id\":");
                 try scoot.jsonio.writeString(out, res.session_id);
                 try out.writeAll(",\"reply\":");
