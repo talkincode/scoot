@@ -194,6 +194,8 @@ pub const McpServer = mcp_tool.Server;
 pub const Mcp = struct {
     /// Larger catalogs expose search/describe/call instead of every schema.
     inline_limit: usize = 8,
+    /// Larger server sets are only contacted by named searches.
+    eager_limit: usize = 5,
     servers: []const McpServer = &.{},
 };
 

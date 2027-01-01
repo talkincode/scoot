@@ -632,7 +632,7 @@ const UiState = struct {
                 \\/model [name|#|id]     List configured models or switch model/profile
                 \\/param [k v | reset]   Show or tune active model parameters (temperature, top_p, max_tokens, ...)
                 \\/mode [mode]           Switch policy: confirm | guarded | yolo | readonly
-                \\/mcp                   List connected MCP servers and discovered tools
+                \\/mcp                   List MCP connection status and discovered tools
                 \\/vault [list|set|rm]   Manage encrypted vault secrets (reference as vault:<name>)
                 \\/usage                 Show session token usage, cache hits, and speed
                 \\/think                 Toggle expanded reasoning trace (default: collapsed)
@@ -714,8 +714,10 @@ const UiState = struct {
             for (stats) |st| {
                 if (st.connected) {
                     try w.print("• {s} ({s}): connected, {d} tools\n", .{ st.name, st.transport, st.tool_count });
+                } else if (st.err_msg) |err| {
+                    try w.print("• {s} ({s}): failed ({s})\n", .{ st.name, st.transport, err });
                 } else {
-                    try w.print("• {s} ({s}): failed ({s})\n", .{ st.name, st.transport, st.err_msg orelse "error" });
+                    try w.print("• {s} ({s}): deferred\n", .{ st.name, st.transport });
                 }
             }
             for (mgr.tools.items) |t| {

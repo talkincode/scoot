@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 pub const Options = struct {
     keep_recent: usize,
     target_budget_bytes: ?usize = null,
+    on_overflow: bool = false,
     io: ?std.Io = null,
 };
 
@@ -48,6 +49,8 @@ pub const Context = struct {
     // Reconstruct the same previews on a later pin/unpin, never the raw output.
     clip_end: usize = 0,
     clip_limit: usize = 0,
+    // Only a provider-confirmed overflow can shorten an older initial goal.
+    clip_first: bool = false,
     pins: [4]Range = undefined,
     count: usize = 0,
 
@@ -166,6 +169,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
     const n = archive.len;
     var prefix: usize = 0;
     while (prefix < n and archive[prefix].role == .system) prefix += 1;
+    const first = prefix;
     if (prefix < n and archive[prefix].role == .user) prefix += 1;
     if (n <= prefix) return false;
     var latest = n;
@@ -177,15 +181,37 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
 
     var next = state;
     const summary = state.summary orelse n;
+    const notice = "\n[truncated; use recall]";
+    const first_limit = 1024;
     var marker_limit: usize = 0;
     if (opts) |options| {
-        const target = options.target_budget_bytes orelse std.math.maxInt(usize);
+        var target = options.target_budget_bytes orelse std.math.maxInt(usize);
         const before = historyBytes(sess.items());
         var required: usize = 0;
         for (archive, 0..) |m, i| {
             if (i < prefix or i == user or i == receipt or state.pinned(i)) {
-                required += historyBytes(archive[i..][0..1]);
+                required += if (next.clip_first and i == first and !state.pinned(i)) first_limit else historyBytes(archive[i..][0..1]);
             } else if (i == summary) required += m.content.len;
+        }
+        if (options.on_overflow) {
+            // The 65% shrink target is advisory. A retry must retain the
+            // latest tool batch, including evidence of completed writes when
+            // the same batch also returned a context_compact summary.
+            const start = groupStart(archive, n - 1);
+            var batch: usize = 0;
+            if (archive[start].tool_calls.len != 0 and !state.pinned(start)) {
+                batch = historyBytes(archive[start..][0..1]);
+                for (archive[start + 1 ..], start + 1..) |result, i| {
+                    if (i != summary) batch += @min(result.content.len, 256);
+                }
+            }
+            if (required + batch > target and !next.clip_first and first < prefix and user < n and
+                archive[first].content.len > first_limit and !state.pinned(first))
+            {
+                next.clip_first = true;
+                required -= archive[first].content.len - first_limit;
+            }
+            target = @max(target, required + batch);
         }
         if (required > target) return false;
         var room = target - required;
@@ -206,10 +232,11 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
                     if (!newest_tools) break;
                     const call_bytes = historyBytes(archive[start..][0..1]);
                     if (call_bytes > room) {
-                        if (summary >= start and summary < cut) break;
+                        if (!options.on_overflow and summary >= start and summary < cut) break;
                         return false;
                     }
                     next.clip_limit = (room - call_bytes) / @max(1, cut - start - 1);
+                    if (options.on_overflow) next.clip_limit = @max(next.clip_limit, 256);
                     next.clip_end = n;
                     clipped = true;
                     cut = start;
@@ -220,11 +247,11 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
             }
             cut = start;
         }
-        if (cut <= floor and !clipped) return false;
+        if (cut <= floor and !clipped and next.clip_first == state.clip_first) return false;
         next.suffix = cut;
         // Avoid growing a byte-triggered view just to include an explanation.
         const used = target - room;
-        marker_limit = @min(room, 3500);
+        if (cut > floor) marker_limit = @min(room, 3500);
         if (options.target_budget_bytes != null) marker_limit = @min(marker_limit, before -| used -| 1);
     }
 
@@ -244,10 +271,11 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
         }
         if (i < prefix or i >= next.suffix or i == user or i == receipt or state.pinned(i)) {
             var shown = m;
-            if (i >= next.suffix and i < next.clip_end and m.role == .tool and i != summary and m.content.len > next.clip_limit) {
-                const notice = "\n[truncated; use recall]";
+            const clip_first = i == first and next.clip_first and !state.pinned(i);
+            if (clip_first or (i >= next.suffix and i < next.clip_end and m.role == .tool and i != summary and m.content.len > next.clip_limit)) {
+                const limit = if (clip_first) first_limit else next.clip_limit;
                 const text = try std.mem.concat(gpa, u8, &.{
-                    utf8Prefix(m.content, next.clip_limit -| notice.len), notice[0..@min(next.clip_limit, notice.len)],
+                    utf8Prefix(m.content, limit -| notice.len), notice[0..@min(limit, notice.len)],
                 });
                 try adopt(gpa, &owned, text);
                 shown.content = text;
@@ -261,7 +289,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
     if (opts) |options| {
         if (options.target_budget_bytes) |target| {
             const bytes = historyBytes(rebuilt.items);
-            if (bytes > target or bytes >= historyBytes(sess.items())) return false;
+            if ((!options.on_overflow and bytes > target) or bytes >= historyBytes(sess.items())) return false;
         }
     }
     sess.messages.deinit(gpa);

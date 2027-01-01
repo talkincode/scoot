@@ -11,6 +11,7 @@ python3 eval/session_smoke.py
 python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
 python3 eval/p3_smoke.py
+python3 eval/p4_smoke.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -35,6 +36,8 @@ The offline agent suite exercises JSON and SSE recovery, rejected partial tool b
 The offline recovery suite kills a CLI process after a shell write, checks the missing receipt and verifies that recovery never repeats the write. It also covers active locks, turn limits, denied calls, failed transcript saves and offline acknowledgment. Run `python3 eval/recovery_smoke.py /path/to/scoot` to check a separate build.
 
 The offline P3 suite checks SSE null keepalives, reused tool indexes and rejection of ambiguous batches. It tests shell group cleanup on timeout and termination, masking of partial output and deadlines after both pipes close. It also covers concurrent turns, stale TUI sessions, `/clear`, physical directory matching, project skill trust and explicit resume of legacy transcripts. Pass a binary path to `python3 eval/p3_smoke.py` to test a separate build.
+
+The offline P4 suite exercises bounded stdio and HTTP MCP discovery, lazy reuse and zero connections in readonly mode. It checks request deadlines, context retry with preserved tool receipts, and redacted output recall with and without capture gaps. Include an optional binary path to test a separate build.
 
 ## Cases
 

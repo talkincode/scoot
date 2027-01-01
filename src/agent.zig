@@ -113,7 +113,7 @@ const HttpArgs = struct { method: []const u8 = "GET", url: []const u8, body: ?[]
 const SkillArgs = struct { name: []const u8, path: []const u8 = "SKILL.md" };
 const RecallArgs = output_log.RecallArgs;
 const McpArgs = struct { name: []const u8, arguments: ?std.json.Value = null };
-const McpSearchArgs = struct { query: []const u8 = "", offset: usize = 0 };
+const McpSearchArgs = struct { server: ?[]const u8 = null, query: []const u8 = "", offset: usize = 0 };
 const CompactArgs = struct { summary: []const u8 };
 const PinArgs = struct { seq: usize };
 
@@ -190,7 +190,7 @@ const catalog_defs = [_]llm.ToolDef{
     .{
         .name = "mcp_search",
         .description = "Find MCP tools by server, name or description. Omit query to browse. Offset starts at 0.",
-        .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}}}",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}}}",
     },
     .{
         .name = "mcp_describe",
@@ -274,6 +274,7 @@ pub const Agent = struct {
     complete_ctx: *anyopaque,
     complete_fn: CompleteFn,
     max_turns: u32 = 32,
+    max_retries: u32 = 2,
     sessions_dir: ?[]const u8 = null,
     cache_outputs: bool = true,
     budget_feedback: bool = true,
@@ -361,18 +362,23 @@ pub const Agent = struct {
             const used = compressor.historyBytes(sess.items());
             if (used > limit or over_tokens) {
                 const target = if (used <= limit) (used * 65) / 100 else limit;
-                if (try self.compactor.compact(backing, sess, .{
-                    .keep_recent = 10,
-                    .target_budget_bytes = target,
-                    .io = self.io,
-                })) {
-                    self.last_turn_prompt_tokens = 0;
-                    progress.compactions += 1;
-                    self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
-                }
+                _ = try self.compact(backing, sess, progress, target, false);
                 if (compressor.historyBytes(sess.items()) > limit) return error.ContextBudgetExceeded;
             }
         }
+    }
+
+    fn compact(self: *Agent, backing: std.mem.Allocator, sess: *session.Session, progress: *Progress, target: usize, overflow: bool) !bool {
+        if (!try self.compactor.compact(backing, sess, .{
+            .keep_recent = 10,
+            .target_budget_bytes = target,
+            .on_overflow = overflow,
+            .io = self.io,
+        })) return false;
+        self.last_turn_prompt_tokens = 0;
+        progress.compactions += 1;
+        self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
+        return true;
     }
 
     /// Runs the native tool-calling loop until the assistant produces a final
@@ -402,11 +408,14 @@ pub const Agent = struct {
             progress.turn = turn + 1;
             const tool_defs: []const llm.ToolDef = if (recovering or partial.items.len > 0) &.{} else try self.collectToolDefs(arena, progress.selected);
             try self.prepareContext(backing, sess, &progress, tool_defs, partial.items.len);
-            const request = try progress.messages(arena, self, sess, partial.items);
             if (partial.items.len == 0) self.emitEvent(.{ .thinking = .{ .turn = turn + 1 } });
 
             var stream_bridge = StreamBridge{ .agent = self };
-            const completion = self.complete_fn(self.complete_ctx, arena, request, .{
+            // Both attempts stay inside this completion. No agent restart, tool
+            // dispatch or journal mutation occurs between model requests.
+            var retry = llm.Retry{ .max_retries = self.max_retries };
+            const opts = llm.ChatOptions{
+                .retry = &retry,
                 .tools = tool_defs,
                 .stream = self.stream,
                 .sink = if (self.events != null) .{
@@ -414,9 +423,18 @@ pub const Agent = struct {
                     .on_reasoning = StreamBridge.onReasoning,
                     .on_content = StreamBridge.onContent,
                 } else null,
-            }) catch |err| {
-                cancelled = err == error.Cancelled;
-                return err;
+            };
+            var shrunk = false;
+            const completion = while (true) {
+                const request = try progress.messages(arena, self, sess, partial.items);
+                break self.complete_fn(self.complete_ctx, arena, request, opts) catch |err| {
+                    cancelled = err == error.Cancelled;
+                    if (err != error.BackendError or !retry.context_overflow or shrunk or stream_bridge.emitted) return err;
+                    const target = compressor.historyBytes(sess.items()) * 65 / 100;
+                    if (!try self.compact(backing, sess, &progress, target, true)) return err;
+                    shrunk = true;
+                    continue;
+                };
             };
 
             if (completion.usage.has_usage) {
@@ -593,7 +611,13 @@ pub const Agent = struct {
         }
         if (self.mcp) |mgr| {
             if (self.policy_mode != .readonly) {
-                if (mgr.tools.items.len > self.mcp_inline_limit) {
+                if (mgr.lazy) {
+                    var search = catalog_defs[0];
+                    search.description = try std.fmt.allocPrint(arena, "Pass server to connect and search its tools. Optional query and offset. Servers:\n{s}", .{try mgr.serverNames(arena)});
+                    try list.append(arena, search);
+                    if (mgr.tools.items.len > 0) try list.appendSlice(arena, catalog_defs[1..]);
+                    if (selected) |d| try list.append(arena, d);
+                } else if (mgr.tools.items.len > self.mcp_inline_limit) {
                     try list.appendSlice(arena, &catalog_defs);
                     if (selected) |d| try list.append(arena, d);
                 } else try mgr.appendToolDefs(arena, &list);
@@ -642,7 +666,7 @@ pub const Agent = struct {
             .mcp_search, .mcp_describe, .mcp_call => blk: {
                 if (self.policy_mode == .readonly) break :blk .{ .deny = "MCP disabled in readonly mode" };
                 const mgr = self.mcp orelse break :blk .{ .deny = "no MCP manager connected" };
-                if (mgr.tools.items.len <= self.mcp_inline_limit) break :blk .{ .deny = "use native MCP tools" };
+                if (!mgr.lazy and mgr.tools.items.len <= self.mcp_inline_limit) break :blk .{ .deny = "use native MCP tools" };
                 if (bt != .mcp_search) {
                     const args = parseToolArgs(McpArgs, arena, input) catch break :blk .{ .deny = "invalid MCP arguments" };
                     if (mgr.findToolByQualifiedName(args.name) == null) break :blk .{ .deny = "unknown MCP tool" };
@@ -729,8 +753,9 @@ pub const Agent = struct {
                 const res = try tools.bash.run(arena, self.io, args.command, .{
                     .timeout_ms = self.tool_timeout_ms,
                     .environ_map = environ_map,
+                    .capture_log = true,
                 });
-                if (res.timed_out) record.status = .@"error" else record.code = res.exit_code;
+                if (res.timed_out or res.output_limit_hit) record.status = .@"error" else record.code = res.exit_code;
                 break :blk try log.format(arena, res);
             },
             .file_read => blk: {
@@ -805,7 +830,14 @@ pub const Agent = struct {
             .context_compact => compressor.summarize(arena, sess, (try parseToolArgs(CompactArgs, arena, input)).summary),
             .mcp_search => blk: {
                 const args = try parseToolArgs(McpSearchArgs, arena, input);
-                break :blk try log.previewText(arena, try self.mcp.?.search(arena, args.query, args.offset), 1500);
+                const mgr = self.mcp orelse return error.McpNotConnected;
+                const found = if (args.server) |server|
+                    try mgr.searchServer(arena, server, args.query, args.offset)
+                else if (mgr.lazy)
+                    try mgr.serverNames(arena)
+                else
+                    try mgr.search(arena, args.query, args.offset);
+                break :blk try log.previewText(arena, found, 1500);
             },
             .mcp_describe, .mcp_call => blk: {
                 const args = try parseToolArgs(McpArgs, arena, input);
@@ -815,7 +847,7 @@ pub const Agent = struct {
                 // Expose one native schema for a single round. Large schemas or
                 // extra selections use the bounded preview and mcp_call instead.
                 const cost = t.qualified_name.len + t.description.len + t.input_schema_json.len + 84;
-                if (mgr.tools.items.len > self.mcp_inline_limit and progress.selected == null and cost <= 4096 and
+                if (progress.selected == null and cost <= 4096 and
                     (progress.history_limit == 0 or compressor.historyBytes(sess.items()) + cost + 512 < progress.history_limit))
                 {
                     const receipt = try std.fmt.allocPrint(arena, "Native tool {s} available for the next turn.", .{t.qualified_name});
@@ -866,14 +898,17 @@ pub const Agent = struct {
 
 const StreamBridge = struct {
     agent: *Agent,
+    emitted: bool = false,
 
     fn onReasoning(ctx: *anyopaque, chunk: []const u8) void {
         const self: *StreamBridge = @ptrCast(@alignCast(ctx));
+        if (chunk.len > 0) self.emitted = true;
         self.agent.emitEvent(.{ .reasoning_delta = .{ .chunk = chunk } });
     }
 
     fn onContent(ctx: *anyopaque, chunk: []const u8) void {
         const self: *StreamBridge = @ptrCast(@alignCast(ctx));
+        if (chunk.len > 0) self.emitted = true;
         self.agent.emitEvent(.{ .content_delta = .{ .chunk = chunk } });
     }
 };

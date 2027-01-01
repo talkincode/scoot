@@ -15,6 +15,10 @@ pub const Result = struct {
     stderr: []const u8 = "",
     exit_code: i32 = 0,
     timed_out: bool = false,
+    output_limit_hit: bool = false,
+    /// When nonzero the corresponding buffer holds equal head/tail halves.
+    stdout_omitted: usize = 0,
+    stderr_omitted: usize = 0,
 };
 
 test {

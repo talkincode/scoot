@@ -75,10 +75,12 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(payload.encode())
 
 
-class AgentTests(unittest.TestCase):
+class LoopbackTest(unittest.TestCase):
+    handler = Model
+
     @classmethod
     def setUpClass(cls):
-        cls.model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        cls.model = ThreadingHTTPServer(("127.0.0.1", 0), cls.handler)
         cls.worker = threading.Thread(target=cls.model.serve_forever, args=(0.05,), daemon=True)
         cls.worker.start()
 
@@ -134,6 +136,8 @@ class AgentTests(unittest.TestCase):
     def archive(self, sid="a"):
         return [json.loads(s) for s in self.logs[sid].read_text().splitlines()]
 
+
+class AgentTests(LoopbackTest):
     def test_continue_only_text_and_commit_once(self):
         for stream in (True, False):
             sid = str(stream)

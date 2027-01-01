@@ -29,7 +29,9 @@ pub const RunResult = struct {
 
 pub const RunOptions = struct {
     result_allocator: ?std.mem.Allocator = null,
-    max_retries: u32 = 0,
+    /// Retry only transient failures of the current model request, never a run.
+    /// Capped at two. Zero disables transient retries.
+    max_retries: u32 = 2,
     event_sink: ?*const agent.EventSink = null,
     stream: ?bool = null,
 };
@@ -102,7 +104,8 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
     state.mcp_manager.opts.timeout_ms = cfg.tools.timeout_ms;
     state.mcp_manager.opts.ca_file = cfg.backend.ca_file;
     state.mcp_manager.opts.vault = &state.vault;
-    try state.mcp_manager.connectAll(cfg.mcp.servers);
+    const mode = if (options.readonly) policy.Mode.readonly else policy.Mode.fromString(cfg.tools.policy);
+    try state.mcp_manager.configure(cfg.mcp.servers, mode == .readonly or cfg.mcp.servers.len > cfg.mcp.eager_limit);
 
     state.agent_template = agent.Agent.initClient(&state.client);
     state.agent_template.max_turns = cfg.agent.max_turns;
@@ -112,7 +115,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
     state.agent_template.budget_feedback = cfg.agent.budget_feedback;
     state.agent_template.mcp_inline_limit = cfg.mcp.inline_limit;
     state.agent_template.tool_timeout_ms = cfg.tools.timeout_ms;
-    state.agent_template.policy_mode = if (options.readonly) .readonly else policy.Mode.fromString(cfg.tools.policy);
+    state.agent_template.policy_mode = mode;
     state.agent_template.ca_file = cfg.backend.ca_file;
     state.agent_template.env = options.env;
     state.agent_template.secret_env_names = try cfg.secretEnvNames(arena);
@@ -166,16 +169,8 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     ag.events = options.event_sink;
     ag.stream = options.stream orelse (options.event_sink != null);
 
-    var attempt: u32 = 0;
-    const reply = while (true) {
-        if (ag.run(arena, &sess)) |r| break r else |err| {
-            if (!sess.needs_reload and attempt < options.max_retries and err == error.BackendError) {
-                attempt += 1;
-                continue;
-            }
-            return err;
-        }
-    };
+    ag.max_retries = options.max_retries;
+    const reply = try ag.run(arena, &sess);
     try sess.persist(state.io, state.dirs.sessions_dir);
 
     return .{
