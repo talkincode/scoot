@@ -348,6 +348,7 @@ pub const Client = struct {
             has_key,
             auth,
             opts,
+            messages,
             self.timeout_ms,
         );
 
@@ -403,6 +404,7 @@ fn executeWithTimeout(
     has_key: bool,
     auth: []const u8,
     opts: ChatOptions,
+    history: []const Message,
     timeout_ms: u64,
 ) FetchOutcome {
     const effective_timeout_ms = proc.effectiveTimeoutMs(timeout_ms, default_timeout_ms);
@@ -410,7 +412,7 @@ fn executeWithTimeout(
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
 
-    sel.concurrent(.done, doChatRequest, .{ arena, http_client, url, body, has_key, auth, opts }) catch |err| {
+    sel.concurrent(.done, doChatRequest, .{ arena, http_client, url, body, has_key, auth, opts, history }) catch |err| {
         return .{ .err = @errorName(err) };
     };
     sel.concurrent(.timed_out, sleepDeadline, .{ io, effective_timeout_ms }) catch |err| {
@@ -438,6 +440,7 @@ fn doChatRequest(
     has_key: bool,
     auth: []const u8,
     opts: ChatOptions,
+    history: []const Message,
 ) FetchOutcome {
     const uri = std.Uri.parse(url) catch |e| return .{ .err = @errorName(e) };
     const extra_headers: []const std.http.Header = if (opts.stream)
@@ -482,7 +485,7 @@ fn doChatRequest(
                 return .{ .status = status, .err = @errorName(e) };
             const trimmed = std.mem.trimStart(u8, full, " \t\r\n");
             if (trimmed.len > 0 and trimmed[0] == '{') {
-                const comp = parseNonStreaming(arena, trimmed) catch |e|
+                const comp = parseJsonResponse(arena, trimmed, history) catch |e|
                     return .{ .status = status, .err = @errorName(e), .raw_error = full };
                 if (opts.sink) |s| {
                     s.emitReasoning(comp.reasoning);
@@ -490,19 +493,20 @@ fn doChatRequest(
                 }
                 return .{ .status = status, .completion = comp };
             }
-            const comp = parseSsePayload(arena, full, opts.sink) catch |e|
+            var buffered = std.Io.Reader.fixed(full);
+            const comp = readSseStream(arena, &buffered, opts.sink, history) catch |e|
                 return .{ .status = status, .err = @errorName(e), .raw_error = full };
             return .{ .status = status, .completion = comp };
         }
 
-        const comp = readSseStream(arena, reader, opts.sink) catch |e|
+        const comp = readSseStream(arena, reader, opts.sink, history) catch |e|
             return .{ .status = status, .err = @errorName(e) };
         return .{ .status = status, .completion = comp };
     }
 
     const resp_body = reader.allocRemaining(arena, .limited(8 * 1024 * 1024)) catch |e|
         return .{ .status = status, .err = @errorName(e) };
-    const comp = parseNonStreaming(arena, resp_body) catch |e|
+    const comp = parseJsonResponse(arena, resp_body, history) catch |e|
         return .{ .status = status, .err = @errorName(e), .raw_error = resp_body };
     if (opts.sink) |s| {
         s.emitReasoning(comp.reasoning);
@@ -643,8 +647,52 @@ fn isReservedRequestField(key: []const u8) bool {
         std.mem.eql(u8, key, "stream_options");
 }
 
+const max_tool_calls = 64;
+
+fn toolId(item: std.json.ObjectMap) ![]const u8 {
+    const raw = item.get("id") orelse return "";
+    return switch (raw) {
+        .null => "",
+        .string => raw.string,
+        else => error.MalformedResponse,
+    };
+}
+
+fn hasCallId(calls: []const ToolCall, id: []const u8) bool {
+    for (calls) |call| if (std.mem.eql(u8, call.id, id)) return true;
+    return false;
+}
+
+// Reserve every provider ID before filling gaps, including IDs supplied later
+// in the batch. Never manufacture a reference to a tool in the request history.
+fn fillCallIds(arena: std.mem.Allocator, calls: []ToolCall, history: []const Message) !void {
+    var next: usize = 0;
+    for (calls, 0..) |*call, i| {
+        if (call.id.len != 0) {
+            if (hasCallId(calls[0..i], call.id)) return error.AmbiguousToolCall;
+            continue;
+        }
+        next = @max(next, i);
+        search: while (true) {
+            var buf: [32]u8 = undefined;
+            const id = try std.fmt.bufPrint(&buf, "call_{d}", .{next});
+            next += 1;
+            if (hasCallId(calls, id)) continue;
+            for (history) |m| {
+                if (hasCallId(m.tool_calls, id) or std.mem.eql(u8, m.tool_call_id orelse "", id)) continue :search;
+            }
+            call.id = try arena.dupe(u8, id);
+            break;
+        }
+    }
+}
+
 const PartialToolCall = struct {
-    id: std.ArrayList(u8) = .empty,
+    id: []const u8 = "",
+    // Each bit tracks an index used by this call. Some gateways reuse an
+    // index for another ID, making subsequent index-only deltas ambiguous.
+    indices: u64 = 0,
+    order: usize,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
 };
@@ -674,6 +722,7 @@ const SseAccumulator = struct {
         }
 
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch return error.MalformedResponse;
+        if (parsed == .null) return false; // JSON null keepalive from some gateways.
         if (parsed != .object) return error.MalformedResponse;
         if (parsed.object.get("error")) |e| if (e != .null) return error.IncompleteStream;
         self.got_any_chunk = true;
@@ -711,68 +760,94 @@ const SseAccumulator = struct {
             }
         }
         if (delta.get("tool_calls")) |tcs| {
-            if (tcs == .array) {
-                for (tcs.array.items) |item| {
-                    try self.mergeToolCallDelta(arena, item);
-                }
-            }
+            if (tcs != .null and tcs != .array) return error.MalformedResponse;
+            if (tcs == .array) for (tcs.array.items) |item| {
+                try self.mergeToolCallDelta(arena, item);
+            };
         }
         return false;
     }
 
+    fn slot(self: *SseAccumulator, arena: std.mem.Allocator, item: std.json.ObjectMap) !*PartialToolCall {
+        const id = try toolId(item);
+        const raw = item.get("index") orelse .null;
+        const calls = self.tool_calls.items;
+        var order = calls.len;
+        var bit: u64 = 0;
+        if (raw != .null) {
+            if (raw != .integer or raw.integer < 0 or raw.integer >= max_tool_calls) return error.MalformedResponse;
+            order = @intCast(raw.integer);
+            bit = @as(u64, 1) << @intCast(order);
+        }
+
+        // Prefer an explicit ID, even when its index has changed. Without
+        // one we need exactly one possible owner, never just the last call.
+        if (id.len > 0) {
+            for (calls) |*call| {
+                if (std.mem.eql(u8, call.id, id)) {
+                    call.indices |= bit;
+                    return call;
+                }
+            }
+        }
+        var matching: ?*PartialToolCall = null;
+        for (calls) |*call| {
+            if (id.len != 0 and call.id.len != 0) continue;
+            if (bit != 0 and call.indices & bit == 0) {
+                // The first fragment can omit its index on single-call streams.
+                if (bit != 1 or calls.len != 1 or call.indices != 0) continue;
+            }
+            if (matching != null) return error.AmbiguousToolCall;
+            matching = call;
+        }
+        if (matching) |call| {
+            if (id.len != 0) call.id = id;
+            call.indices |= bit;
+            return call;
+        }
+
+        if (calls.len >= max_tool_calls) return error.MalformedResponse;
+        var pos = calls.len;
+        while (pos > 0 and calls[pos - 1].order > order) pos -= 1;
+        try self.tool_calls.insert(arena, pos, .{ .id = id, .indices = bit, .order = order });
+        return &self.tool_calls.items[pos];
+    }
+
     fn mergeToolCallDelta(self: *SseAccumulator, arena: std.mem.Allocator, item: std.json.Value) !void {
         if (item != .object) return error.MalformedResponse;
-        const idx: usize = blk: {
-            if (item.object.get("index")) |iv| {
-                if (iv == .integer and iv.integer >= 0) break :blk @intCast(iv.integer);
-            }
-            break :blk if (self.tool_calls.items.len == 0) 0 else self.tool_calls.items.len - 1;
-        };
-        if (idx >= 64) return error.MalformedResponse;
-        while (self.tool_calls.items.len <= idx) {
-            try self.tool_calls.append(arena, .{});
-        }
-        var tc = &self.tool_calls.items[idx];
-        if (item.object.get("id")) |idv| {
-            if (idv == .string and idv.string.len > 0 and tc.id.items.len == 0) {
-                try tc.id.appendSlice(arena, idv.string);
+        const tc = try self.slot(arena, item.object);
+        const fv = item.object.get("function") orelse return;
+        if (fv != .object) return error.MalformedResponse;
+        if (fv.object.get("name")) |nv| {
+            if (nv != .null and nv != .string) return error.MalformedResponse;
+            if (nv == .string and nv.string.len != 0) {
+                // Permit split names, but not a second declaration under one ID.
+                if (tc.name.items.len != 0 and (tc.arguments.items.len != 0 or @popCount(tc.indices) > 1 or
+                    std.mem.eql(u8, tc.name.items, nv.string))) return error.AmbiguousToolCall;
+                try tc.name.appendSlice(arena, nv.string);
             }
         }
-        if (item.object.get("function")) |fv| {
-            if (fv == .object) {
-                if (fv.object.get("name")) |nv| {
-                    if (nv == .string and nv.string.len > 0) {
-                        try tc.name.appendSlice(arena, nv.string);
-                    }
-                }
-                if (fv.object.get("arguments")) |av| {
-                    if (av != .string) return error.MalformedResponse;
-                    if (av.string.len > 0) {
-                        try tc.arguments.appendSlice(arena, av.string);
-                    }
-                }
-            }
+        if (fv.object.get("arguments")) |av| {
+            if (av != .string) return error.MalformedResponse;
+            try tc.arguments.appendSlice(arena, av.string);
         }
     }
 
-    fn finish(self: *SseAccumulator, arena: std.mem.Allocator) !Completion {
+    fn finish(self: *SseAccumulator, arena: std.mem.Allocator, history: []const Message) !Completion {
         // Accept older gateways with just [DONE] or just a finish reason, but
         // never interpret an interrupted stream as a decision to stop.
         if (!self.done and self.finish_reason.len == 0) return error.IncompleteStream;
         var calls: std.ArrayList(ToolCall) = .empty;
-        for (self.tool_calls.items, 0..) |tc, idx| {
-            if (tc.name.items.len == 0) return error.MalformedResponse;
-            const call_id = if (tc.id.items.len > 0)
-                tc.id.items
-            else
-                try std.fmt.allocPrint(arena, "call_{d}", .{idx});
+        for (self.tool_calls.items) |tc| {
+            if (tc.name.items.len == 0 or tc.order >= self.tool_calls.items.len) return error.MalformedResponse;
             const args = if (tc.arguments.items.len > 0) tc.arguments.items else "{}";
             try calls.append(arena, .{
-                .id = call_id,
+                .id = tc.id,
                 .name = tc.name.items,
                 .arguments = args,
             });
         }
+        try fillCallIds(arena, calls.items, history);
         return .{
             .content = self.content.items,
             .reasoning = self.reasoning.items,
@@ -784,7 +859,7 @@ const SseAccumulator = struct {
     }
 };
 
-fn readSseStream(arena: std.mem.Allocator, reader: *std.Io.Reader, sink: ?StreamSink) !Completion {
+fn readSseStream(arena: std.mem.Allocator, reader: *std.Io.Reader, sink: ?StreamSink, history: []const Message) !Completion {
     var acc: SseAccumulator = .{};
     var line_buf: std.ArrayList(u8) = .empty;
     while (true) {
@@ -819,21 +894,20 @@ fn readSseStream(arena: std.mem.Allocator, reader: *std.Io.Reader, sink: ?Stream
         if (try acc.feedLine(arena, line, sink)) break;
     }
     if (!acc.got_any_chunk) return error.MalformedResponse;
-    return acc.finish(arena);
+    return acc.finish(arena, history);
 }
 
 pub fn parseSsePayload(arena: std.mem.Allocator, payload: []const u8, sink: ?StreamSink) !Completion {
-    var acc: SseAccumulator = .{};
-    var it = std.mem.splitScalar(u8, payload, '\n');
-    while (it.next()) |line| {
-        if (try acc.feedLine(arena, line, sink)) break;
-    }
-    if (!acc.got_any_chunk) return error.MalformedResponse;
-    return acc.finish(arena);
+    var reader = std.Io.Reader.fixed(payload);
+    return readSseStream(arena, &reader, sink, &.{});
 }
 
 /// Parses a standard non-streaming Chat Completions response JSON.
 pub fn parseNonStreaming(arena: std.mem.Allocator, body: []const u8) !Completion {
+    return parseJsonResponse(arena, body, &.{});
+}
+
+fn parseJsonResponse(arena: std.mem.Allocator, body: []const u8, history: []const Message) !Completion {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
         return error.MalformedResponse;
     if (parsed != .object) return error.MalformedResponse;
@@ -857,17 +931,16 @@ pub fn parseNonStreaming(arena: std.mem.Allocator, body: []const u8) !Completion
 
     var calls: std.ArrayList(ToolCall) = .empty;
     if (msg.get("tool_calls")) |tcs| {
+        if (tcs != .null and tcs != .array) return error.MalformedResponse;
         if (tcs == .array) {
-            for (tcs.array.items, 0..) |item, idx| {
+            if (tcs.array.items.len > max_tool_calls) return error.MalformedResponse;
+            for (tcs.array.items) |item| {
                 if (item != .object) return error.MalformedResponse;
                 const fv = item.object.get("function") orelse return error.MalformedResponse;
                 if (fv != .object) return error.MalformedResponse;
                 const nv = fv.object.get("name") orelse return error.MalformedResponse;
                 if (nv != .string or nv.string.len == 0) return error.MalformedResponse;
-                const call_id = if (item.object.get("id")) |idv|
-                    (if (idv == .string and idv.string.len > 0) idv.string else try std.fmt.allocPrint(arena, "call_{d}", .{idx}))
-                else
-                    try std.fmt.allocPrint(arena, "call_{d}", .{idx});
+                const call_id = try toolId(item.object);
                 const args = if (fv.object.get("arguments")) |av|
                     (if (av == .string) av.string else return error.MalformedResponse)
                 else
@@ -881,6 +954,7 @@ pub fn parseNonStreaming(arena: std.mem.Allocator, body: []const u8) !Completion
         }
     }
 
+    try fillCallIds(arena, calls.items, history);
     const usage = if (parsed.object.get("usage")) |uv| parseUsageValue(uv) else Usage{};
     return .{
         .content = content,
@@ -995,6 +1069,98 @@ test "buildRequestBody serializes messages, tool_calls, tool results, and tools"
     try std.testing.expectEqualStrings("END", parsed.object.get("stop").?.array.items[0].string);
     try std.testing.expectEqual(@as(usize, 4), parsed.object.get("messages").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 1), parsed.object.get("tools").?.array.items.len);
+}
+
+test "streamed calls follow IDs across omitted and reused indices" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const begin =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"B","function":{"name":"bash","arguments":"{\"command\":\""}},{"index":0,"id":"A","function":{"name":"bash","arguments":"{\"command\":\""}}]}}]}
+        \\
+    ;
+    const tails =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"B","function":{"arguments":"b\"}"}},{"id":"A","function":{"arguments":"a\"}"}}]},"finish_reason":"tool_calls"}]}
+    ;
+    const reply = try parseSsePayload(arena, begin ++ tails, null);
+    try std.testing.expectEqual(2, reply.tool_calls.len);
+    try std.testing.expectEqualStrings("A", reply.tool_calls[0].id);
+    try std.testing.expectEqualStrings("{\"command\":\"a\"}", reply.tool_calls[0].arguments);
+    try std.testing.expectEqualStrings("B", reply.tool_calls[1].id);
+    try std.testing.expectEqualStrings("{\"command\":\"b\"}", reply.tool_calls[1].arguments);
+
+    const anonymous =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"x\"}"}}]}}]}
+    ;
+    try std.testing.expectError(error.AmbiguousToolCall, parseSsePayload(arena, begin ++ anonymous, null));
+    const reused =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"?"}}]}}]}
+    ;
+    try std.testing.expectError(error.AmbiguousToolCall, parseSsePayload(arena, begin ++ tails ++ "\n" ++ reused, null));
+}
+
+test "streamed calls accept missing indices and enforce both count and index limits" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const single =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":null,"function":{"name":"file_"}}]}}]}
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"A","function":{"name":"read","arguments":"{}"}}]}}]}
+        \\data: [DONE]
+    ;
+    const reply = try parseSsePayload(arena, single, null);
+    try std.testing.expectEqualStrings("file_read", reply.tool_calls[0].name);
+    try std.testing.expectEqualStrings("A", reply.tool_calls[0].id);
+    const duplicated =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"file_"}},{"index":1,"id":"x","function":{"name":"write","arguments":"{}"}}]}}]}
+        \\data: [DONE]
+    ;
+    try std.testing.expectError(error.AmbiguousToolCall, parseSsePayload(arena, duplicated, null));
+    const invalid =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":64,"function":{"name":"x"}}]}}]}
+    ;
+    try std.testing.expectError(error.MalformedResponse, parseSsePayload(arena, invalid, null));
+    var acc: SseAccumulator = .{};
+    for (0..max_tool_calls) |n| {
+        const row = try std.fmt.allocPrint(arena, "{{\"id\":\"id{d}\",\"index\":0,\"function\":{{\"name\":\"x\"}}}}", .{n});
+        try acc.mergeToolCallDelta(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, row, .{}));
+    }
+    const excess = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":\"excess\"}", .{});
+    try std.testing.expectError(error.MalformedResponse, acc.mergeToolCallDelta(arena, excess));
+}
+
+test "synthetic IDs avoid request history and later supplied IDs in both formats" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const history = [_]Message{
+        .{ .role = .assistant, .content = "", .tool_calls = &.{.{ .name = "x", .id = "call_0", .arguments = "{}" }} },
+        .{ .role = .tool, .content = "ok", .tool_call_id = "call_0" },
+    };
+    const calls =
+        \\[{"index":0,"function":{"name":"x"}},{"index":1,"id":"call_1","function":{"name":"y"}}]
+    ;
+    const stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":" ++ calls ++ "}}]}\ndata: [DONE]\n";
+    var reader = std.Io.Reader.fixed(stream);
+    const json = "{\"choices\":[{\"message\":{\"tool_calls\":" ++ calls ++ "}}]}";
+    for ([_]Completion{ try readSseStream(arena, &reader, null, &history), try parseJsonResponse(arena, json, &history) }) |reply| {
+        try std.testing.expectEqualStrings("call_2", reply.tool_calls[0].id);
+        try std.testing.expectEqualStrings("call_1", reply.tool_calls[1].id);
+    }
+    const duplicate =
+        \\{"choices":[{"message":{"tool_calls":[{"id":"dup","function":{"name":"x"}},{"id":"dup","function":{"name":"y"}}]}}]}
+    ;
+    try std.testing.expectError(error.AmbiguousToolCall, parseNonStreaming(arena, duplicate));
+}
+
+test "null events never complete a stream or swallow backend errors" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const prefix = "data: null\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\ndata: null\n";
+    try std.testing.expectError(error.IncompleteStream, parseSsePayload(arena, prefix, null));
+    try std.testing.expectError(error.IncompleteStream, parseSsePayload(arena, prefix ++ "data: {\"error\":{}}\n", null));
+    try std.testing.expectError(error.MalformedResponse, parseSsePayload(arena, "data: null\ndata: [DONE]\n", null));
 }
 
 test "parseSsePayload accumulates reasoning, content, and chunked tool_calls" {

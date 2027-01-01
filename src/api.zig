@@ -44,7 +44,6 @@ const RuntimeState = struct {
     agent_template: agent.Agent,
     dirs: paths.Paths,
     skill_paths: []const []const u8,
-    run_seq: usize = 0,
     audit_max_retained_generations: u32 = audit.default_max_retained_generations,
 };
 
@@ -127,7 +126,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
     state.agent_template.mcp = &state.mcp_manager;
     state.agent_template.vault = &state.vault;
     state.dirs = cfg.dirs;
-    state.skill_paths = if (cfg.skills.enabled) try cfg.skillPaths(arena) else &.{};
+    state.skill_paths = if (cfg.skills.enabled) try cfg.skillPaths(arena, io) else &.{};
     state.audit_max_retained_generations = cfg.audit.max_retained_generations;
 
     return @ptrCast(state);
@@ -149,11 +148,9 @@ pub fn runDetailedWithOptions(rt: *Runtime, goal: []const u8, options: RunOption
     defer run_arena_state.deinit();
     const arena = run_arena_state.allocator();
 
-    const ts_ms = std.Io.Timestamp.now(state.io, .real).toMilliseconds();
-    const sid = try std.fmt.allocPrint(arena, "api-{d}-{d}", .{ ts_ms, state.run_seq });
-    state.run_seq += 1;
-
+    const sid = try session.newId(arena, state.io, "api");
     var sess = session.Session.init(sid);
+    sess.turn.state_dir = state.dirs.state_dir;
     defer sess.deinit(arena);
     try sess.append(arena, .system, agent.system_prompt);
     const refs = injectSkills(arena, state.io, state.skill_paths, &sess);

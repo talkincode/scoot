@@ -45,11 +45,19 @@ git diff | ./zig-out/bin/scoot "review these changes"
 
 Use `make android-arm64` with Zig 0.17.0 and Android NDK 28.2.13676358 for a bionic PIE executable at `zig-out/android-arm64/bin/scoot`. The Linux musl size and static-linking targets are separate. See [Android builds and the one-shot CLI contract](docs/android.md).
 
+`scoot -c` continues the latest session saved for the current physical directory, or starts a new one if none matches. Symlink aliases share a directory. Use `--resume <id>` across directories. Tools run in the current directory and the session keeps its original directory. For older transcripts without a directory, explicitly resume and save once to bind them to the current directory before using `-c`.
+
+Each turn holds `state/<id>.turn.lock` through the save, even for text-only replies. The lock file stays in place, separate from the `.pending` recovery journal. On `SessionBusy`, wait for the active turn to finish. On `SessionReloadRequired`, reload with `/resume <id>` in the TUI or restart with `--resume <id>`. In the TUI, `/clear` starts a new local session and preserves the previous transcript.
+
 For one-shot prompts, exit status `3` with `SessionSaveFailed` on stderr means the generated answer was printed but the session could not be saved. Preserve the answer and check the previous transcript before continuing. In automation, resume an explicit ID and serialize writes to each session.
 
 ## Long tasks and interrupted answers
 
 Scoot continues text cut off by the model's output limit and retries blank replies. A reply gets at most two additional requests within `max_turns`. Continuations have no tools. A truncated tool batch fails before execution. On failure, check any effects of earlier completed batches before retrying.
+
+Scoot ignores SSE `data: null` keepalives and matches tool fragments by call ID, using `index` only when the match is unambiguous. An ambiguous fragment rejects the whole batch before any call runs.
+
+The `bash` timeout covers output collection and waiting for the shell to exit, even after both output streams close. On timeout or output overflow, Scoot kills the command's process group. Timeout results include a bounded preview of captured stdout and stderr with known secrets masked. When the CLI handles `SIGINT` or `SIGTERM`, it cleans up the group before exiting. An unconfirmed shutdown leaves a pending tool receipt for inspection. Processes that leave the group can survive, as can commands running when Scoot itself receives `SIGKILL`.
 
 Clipped tool output can include a `[recall output_id=…]` marker. The model can use `recall` with that ID plus a query or a 1-based line offset and limit, including after resume. Scoot masks known secrets and stores up to eight plaintext outputs of up to 2 MiB each under `state/sessions/<id>.outputs/`. Entries expire after seven days and are removed on the next cache write for that session. Set `cache_outputs = false` under `[tools]` to disable this cache. This leaves existing files and normal session history in place.
 
@@ -69,6 +77,8 @@ Scoot syncs call metadata before dispatch and records results in `state/sessions
 ### Optional tool profile
 
 Use `--tool-profile minimal` or set `tool_profile = "minimal"` under `[agent]` for a shorter default system prompt and fewer built-in tools. This disables `outline` and `http_request`, plus `grep` and `glob` outside readonly mode. Existing permissions, skills and MCP settings still apply. Use `--readonly` to restrict writes and shell access. The default is `full`, which you can restore per run with `--tool-profile full`.
+
+Under `[skills]`, set `trusted_project_dirs = ["/absolute/physical/project"]` to restrict project skill discovery to exact physical directory matches. Use `[]` to disable project discovery or omit the setting to keep `include_project_skills` behavior. User skills and explicitly configured extra paths are unaffected.
 
 ### Optional progress events
 

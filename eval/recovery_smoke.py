@@ -89,7 +89,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_interrupted_first_turn_is_unknown_and_never_replayed(self):
         self.model.requests = []
-        self.model.script = [batch(call("bash", command="echo once >> count; exec sleep 30"))]
+        self.model.script = [batch(call("bash", command="echo $$ > tool-pid; echo once >> count; exec sleep 30"))]
         count = self.root / "count"
         with subprocess.Popen(self.cmd + ["-e", "start"], start_new_session=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, **self.options) as p:
@@ -108,6 +108,15 @@ class RecoveryTests(unittest.TestCase):
             finally:
                 if p.poll() is None:
                     os.killpg(p.pid, signal.SIGKILL)
+                # SIGKILL cannot be forwarded to the separate tool group.
+                pid_file = self.root / "tool-pid"
+                if pid_file.exists() and pid_file.read_text().strip().isdigit():
+                    pid = int(pid_file.read_text())
+                    try:
+                        if pid > 1 and os.getpgid(pid) == pid and pid != os.getpgrp():
+                            os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 p.communicate(timeout=5)
         self.assertEqual(p.returncode, -signal.SIGKILL)
         self.assertFalse(list(self.sessions.glob("*.jsonl")))

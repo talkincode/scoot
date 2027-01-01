@@ -667,10 +667,9 @@ const UiState = struct {
             return;
         }
         if (std.mem.eql(u8, cmd, "/clear")) {
-            if (try self.currentSessionBlocked()) return;
-            self.ctx.sess.clear(gpa);
-            self.ctx.ag.usage = .{};
-            self.ctx.ag.last_turn_prompt_tokens = 0;
+            if (try self.recoveryBlocked(self.ctx.sess.id)) return;
+            const id = try session.newId(gpa, self.ctx.io, "tui");
+            self.replaceSession(id);
             try self.ctx.sess.append(gpa, .system, agent.system_prompt);
             self.clearBlocks();
             try self.addBlock(.notice, "Cleared", "Started a fresh conversation.");
@@ -797,6 +796,12 @@ const UiState = struct {
             }
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             defer arena_state.deinit();
+            var turn = session.Turn{ .state_dir = self.ctx.cfg.dirs.state_dir };
+            defer turn.release();
+            turn.acquire(self.ctx.io, target) catch |err| {
+                try self.addBlock(.err, "Resume", @errorName(err));
+                return;
+            };
             if (try self.recoveryBlocked(target)) return;
             const loaded = session.loadById(arena_state.allocator(), self.ctx.io, self.ctx.sessions_dir, target) catch |err| {
                 var buf: [128]u8 = undefined;
@@ -805,14 +810,8 @@ const UiState = struct {
                 return;
             };
             const id = try gpa.dupe(u8, loaded.id);
-            self.ctx.sess.clear(gpa);
-            gpa.free(self.ctx.sess.id);
-            self.ctx.sess.id = id;
-            self.ctx.sess.needs_reload = false;
-            if (self.ctx.ag.audit) |logger| logger.setContext(id, null);
-            self.ctx.ag.usage = .{};
-            self.ctx.ag.last_turn_prompt_tokens = 0;
-            for (loaded.messages) |m| try self.ctx.sess.appendMessage(gpa, m);
+            self.replaceSession(id);
+            try self.ctx.sess.restore(gpa, loaded);
             self.clearBlocks();
             try self.seedFromSession();
             return;
@@ -1165,6 +1164,17 @@ const UiState = struct {
         return false;
     }
 
+    fn replaceSession(self: *UiState, id: []const u8) void {
+        const sess = self.ctx.sess;
+        sess.deinit(self.ctx.gpa);
+        self.ctx.gpa.free(sess.id);
+        sess.* = session.Session.init(id);
+        sess.turn.state_dir = self.ctx.cfg.dirs.state_dir;
+        if (self.ctx.ag.audit) |logger| logger.setContext(id, null);
+        self.ctx.ag.usage = .{};
+        self.ctx.ag.last_turn_prompt_tokens = 0;
+    }
+
     fn currentSessionBlocked(self: *UiState) !bool {
         const sess = self.ctx.sess;
         if (try self.recoveryBlocked(sess.id)) {
@@ -1181,6 +1191,12 @@ const UiState = struct {
     fn submitPrompt(self: *UiState, prompt: []const u8) !void {
         const gpa = self.ctx.gpa;
         if (try self.currentSessionBlocked()) return;
+        self.ctx.sess.beginTurn(self.ctx.io, self.ctx.sessions_dir) catch |err| {
+            try self.addBlock(.err, "Session", @errorName(err));
+            if (self.ctx.sess.needs_reload) _ = try self.currentSessionBlocked();
+            return;
+        };
+        defer self.ctx.sess.turn.release();
         try self.addBlock(.user, "You", prompt);
         try self.ctx.sess.append(gpa, .user, prompt);
         self.busy = true;

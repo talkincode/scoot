@@ -71,6 +71,7 @@ step "Offline one-shot session smoke"
 python3 eval/session_smoke.py
 python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
+python3 eval/p3_smoke.py
 
 # 6. CLI smoke — matches CI `zig build run -- --version`.
 step "CLI smoke (--version)"

@@ -36,7 +36,7 @@ const usage =
     \\
     \\Options:
     \\  -e, --eval <prompt>     explicit one-shot prompt
-    \\  -c, --continue          resume the most recent session
+    \\  -c, --continue          resume the most recent session in this directory
     \\  --resume <id>           resume a specific session id
     \\  --recover <id>          reconcile an interrupted run with a prompt, tools off
     \\  -y, --yolo              auto-approve all tool calls (unrestricted mode)
@@ -114,6 +114,7 @@ const CliOpts = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    scoot.tools.bash.relay_signals = true;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
     const io = init.io;
@@ -243,12 +244,18 @@ pub fn main(init: std.process.Init) !void {
                 try err_out.print("error: cannot load session '{s}': {s}\n", .{ id, @errorName(err) });
                 die(err_out, 1);
             };
-            try scoot.session.writeMessagesJsonl(out, loaded.messages);
+            try scoot.session.writeMessagesJsonl(out, loaded.messages, loaded.cwd);
             return;
         },
         .recover => |action| {
             const dir = cfg.dirs.sessions_dir;
             const id = action.id orelse return scoot.recovery.list(io, dir, out);
+            var turn = scoot.session.Turn{ .state_dir = cfg.dirs.state_dir };
+            defer turn.release();
+            if (action.ack) turn.acquireRecovery(io, id) catch |err| {
+                try err_out.print("error: {s}\n", .{@errorName(err)});
+                die(err_out, 1);
+            };
             var journal: scoot.recovery.Journal = .{};
             defer journal.close();
             const items = journal.read(arena, io, dir, id, if (action.ack) .ack else .inspect) catch |err| {
@@ -560,35 +567,34 @@ fn prepareSession(
     prefix: []const u8,
 ) !PreparedRun {
     // Validate an explicit binding before resolving credentials or starting MCP.
-    var sess_id: []const u8 = undefined;
-    var loaded_msgs: ?[]scoot.llm.Message = null;
+    var turn = scoot.session.Turn{ .state_dir = cfg.dirs.state_dir };
+    defer turn.release();
+    var saved: ?scoot.session.Loaded = null;
     var journal: scoot.recovery.Journal = .{};
     errdefer journal.close();
     var note: ?[]const u8 = null;
-    if (opts.recover_id) |rid| {
-        const rows = try journal.read(arena, io, cfg.dirs.sessions_dir, rid, .recover);
+    const dir = cfg.dirs.sessions_dir;
+    const resume_target = opts.resume_id orelse if (opts.continue_last)
+        try scoot.session.latestSessionId(arena, io, dir)
+    else
+        null;
+    const sess_id = if (opts.recover_id) |rid| blk: {
+        try turn.acquireRecovery(io, rid);
+        const rows = try journal.read(arena, io, dir, rid, .recover);
         note = try scoot.recovery.summarize(arena, rows);
-        if (scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, rid)) |loaded| {
-            loaded_msgs = loaded.messages;
-        } else |err| if (err != error.SessionNotFound) return err;
-        sess_id = try gpa.dupe(u8, rid);
-    } else if (opts.resume_id) |rid| {
-        try scoot.recovery.requireClear(io, cfg.dirs.sessions_dir, rid);
-        const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, rid);
-        sess_id = try gpa.dupe(u8, loaded.id);
-        loaded_msgs = loaded.messages;
-    } else if (opts.continue_last) {
-        if (try scoot.session.latestSessionId(arena, io, cfg.dirs.sessions_dir)) |latest| {
-            try scoot.recovery.requireClear(io, cfg.dirs.sessions_dir, latest);
-            const loaded = try scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, latest);
-            sess_id = try gpa.dupe(u8, loaded.id);
-            loaded_msgs = loaded.messages;
-        } else {
-            sess_id = try newSessionId(gpa, io, prefix);
-        }
-    } else {
-        sess_id = try newSessionId(gpa, io, prefix);
-    }
+        saved = scoot.session.loadById(arena, io, dir, rid) catch |err| switch (err) {
+            error.SessionNotFound => null,
+            else => return err,
+        };
+        break :blk try gpa.dupe(u8, rid);
+    } else if (resume_target) |rid| blk: {
+        try turn.acquire(io, rid);
+        try scoot.recovery.requireClear(io, dir, rid);
+        saved = try scoot.session.loadById(arena, io, dir, rid);
+        // Selection scans unlocked snapshots. Recheck scope under the turn lock.
+        if (opts.resume_id == null) try saved.?.requireCurrentDirectory(io);
+        break :blk try gpa.dupe(u8, rid);
+    } else try scoot.session.newId(gpa, io, prefix);
 
     errdefer gpa.free(sess_id);
     const v_ptr = try arena.create(scoot.vault.Vault);
@@ -619,8 +625,10 @@ fn prepareSession(
     var sess = scoot.session.Session.init(sess_id);
     errdefer sess.deinit(gpa);
     var skill_refs: []const scoot.agent.SkillRef = &.{};
-    if (loaded_msgs) |msgs| {
-        for (msgs) |m| try sess.appendMessage(gpa, m);
+    sess.turn = turn;
+    turn.file = null;
+    if (saved) |loaded| {
+        try sess.restore(gpa, loaded);
         skill_refs = discoverSkillsOnly(arena, io, cfg);
     } else {
         try sess.append(gpa, .system, scoot.agent.system_prompt);
@@ -836,6 +844,7 @@ fn runInteractiveTui(
     opts: CliOpts,
 ) !void {
     var prep = try prepareSession(gpa, arena, io, env, cfg.*, opts, "tui");
+    prep.sess.turn.release(); // Idle input never holds a writer lock.
     defer {
         prep.audit_sink.close(io);
         prep.mcp_mgr.deinit();
@@ -872,6 +881,7 @@ fn runLineRepl(
     opts: CliOpts,
 ) !void {
     var prep = try prepareSession(gpa, arena, io, env, cfg.*, opts, "repl");
+    prep.sess.turn.release(); // Idle input never holds a writer lock.
     defer {
         prep.audit_sink.close(io);
         prep.mcp_mgr.deinit();
@@ -938,6 +948,13 @@ fn runLineRepl(
             continue;
         }
 
+        prep.sess.beginTurn(io, cfg.dirs.sessions_dir) catch |err| {
+            try err_out.print("error: {s}\n", .{@errorName(err)});
+            try err_out.flush();
+            if (prep.sess.needs_reload) return;
+            continue;
+        };
+        defer prep.sess.turn.release();
         try prep.sess.append(gpa, .user, line);
         var printer = OneShotPrinter{
             .out = out,
@@ -1108,7 +1125,7 @@ fn runDoctor(out: *Io.Writer, arena: std.mem.Allocator, io: Io, env: *const std.
     } else |err| {
         try out.print("  token:    none ({s}; fine for local unauthenticated backends)\n", .{@errorName(err)});
     }
-    const paths = try cfg.skillPaths(arena);
+    const paths = try cfg.skillPaths(arena, io);
     var reg: scoot.skill.Registry = .{};
     reg.discoverAll(arena, io, paths) catch {};
     try out.print("  skills:   {d} discovered\n", .{reg.count()});
@@ -1152,7 +1169,7 @@ fn printModels(out: *Io.Writer, cfg: scoot.config.Config) !void {
 }
 
 fn printSkills(out: *Io.Writer, arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config) !void {
-    const paths = try cfg.skillPaths(arena);
+    const paths = try cfg.skillPaths(arena, io);
     var reg: scoot.skill.Registry = .{};
     try reg.discoverAll(arena, io, paths);
     try out.print("Discovered {d} skills:\n", .{reg.count()});
@@ -1459,7 +1476,7 @@ fn combinePromptAndStdin(arena: std.mem.Allocator, prompt: ?[]const u8, stdin_da
 
 fn discoverSkillsOnly(arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config) []const scoot.agent.SkillRef {
     if (!cfg.skills.enabled) return &.{};
-    const paths = cfg.skillPaths(arena) catch return &.{};
+    const paths = cfg.skillPaths(arena, io) catch return &.{};
     var reg: scoot.skill.Registry = .{};
     reg.discoverAll(arena, io, paths) catch return &.{};
     var refs: std.ArrayList(scoot.agent.SkillRef) = .empty;
@@ -1469,7 +1486,7 @@ fn discoverSkillsOnly(arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config
 
 fn injectSkills(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: scoot.config.Config, sess: *scoot.session.Session) []const scoot.agent.SkillRef {
     if (!cfg.skills.enabled) return &.{};
-    const paths = cfg.skillPaths(arena) catch return &.{};
+    const paths = cfg.skillPaths(arena, io) catch return &.{};
     var reg: scoot.skill.Registry = .{};
     reg.discoverAll(arena, io, paths) catch return &.{};
     if (reg.count() == 0) return &.{};
@@ -1479,11 +1496,6 @@ fn injectSkills(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: s
     var refs: std.ArrayList(scoot.agent.SkillRef) = .empty;
     for (reg.skills.items) |s| refs.append(arena, .{ .name = s.name, .dir = s.dir }) catch return &.{};
     return refs.items;
-}
-
-fn newSessionId(gpa: std.mem.Allocator, io: Io, prefix: []const u8) ![]u8 {
-    const ts_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    return std.fmt.allocPrint(gpa, "{s}-{d}", .{ prefix, ts_ms });
 }
 
 fn readLine(in: *Io.Reader) !?[]const u8 {

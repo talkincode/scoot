@@ -5,6 +5,7 @@ const llm = @import("llm.zig");
 const compressor = @import("compressor.zig");
 const jsonio = @import("jsonio.zig");
 const recovery = @import("recovery.zig");
+const Io = std.Io;
 
 pub const max_session_jsonl_bytes: usize = 10 * 1024 * 1024;
 const jsonl_line_buffer_bytes: usize = (1 << 20) + 4096;
@@ -14,11 +15,96 @@ pub const Summary = struct {
     mtime_ms: i64,
     message_count: usize,
     first_user_summary: []const u8,
+    cwd: ?[]const u8 = null,
 };
 
 pub const Loaded = struct {
     id: []const u8,
     messages: []llm.Message,
+    cwd: ?[]const u8,
+    version: Version,
+
+    pub fn requireCurrentDirectory(self: Loaded, io: Io) !void {
+        const origin = self.cwd orelse return error.SessionReloadRequired;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (!std.mem.eql(u8, origin, try currentDirectory(io, &buf))) return error.SessionReloadRequired;
+    }
+};
+
+pub fn newId(gpa: std.mem.Allocator, io: Io, prefix: []const u8) ![]u8 {
+    var nonce: u64 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    return std.fmt.allocPrint(gpa, "{s}-{d}-{x}", .{ prefix, Io.Timestamp.now(io, .real).toMilliseconds(), nonce });
+}
+
+fn currentDirectory(io: Io, buf: []u8) ![]const u8 {
+    const path = buf[0..try Io.Dir.cwd().realPath(io, buf)];
+    if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidWorkingDirectory;
+    return path;
+}
+
+const Version = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime: Io.Timestamp,
+
+    fn fromStat(st: Io.File.Stat) Version {
+        return .{ .inode = st.inode, .size = st.size, .mtime = st.mtime };
+    }
+};
+
+/// The transcript inode changes on publication and the recovery log exists
+/// only while tools are active. Keep a separate, stable lock in private state.
+/// Closing the descriptor releases it even on process death. Never unlink it.
+pub const Turn = struct {
+    state_dir: ?[]const u8 = null,
+    file: ?Io.File = null,
+    io: Io = undefined,
+
+    pub fn release(self: *Turn) void {
+        if (self.file) |f| f.close(self.io);
+        self.file = null;
+    }
+
+    // Keep recovery's public busy error consistent for both --recover and ack.
+    pub fn acquireRecovery(self: *Turn, io: Io, id: []const u8) !void {
+        self.acquire(io, id) catch |err| return if (err == error.SessionBusy) error.RecoveryBusy else err;
+    }
+
+    pub fn acquire(self: *Turn, io: Io, id: []const u8) !void {
+        const state = self.state_dir orelse return; // in-memory session
+        if (self.file != null) return;
+        if (!isSafeSessionId(id)) return error.InvalidSessionId;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/{s}.turn.lock", .{ state, id });
+        const cwd = Io.Dir.cwd();
+        const file = cwd.createFile(io, path, .{
+            .exclusive = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = .fromMode(0o600),
+        }) catch |err| switch (err) {
+            error.WouldBlock => return error.SessionBusy,
+            error.PathAlreadyExists => blk: {
+                const st = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+                if (st.kind != .file or st.nlink != 1) return error.InvalidSessionLock;
+                break :blk cwd.openFile(io, path, .{
+                    .follow_symlinks = false,
+                    .lock = .exclusive,
+                    .lock_nonblocking = true,
+                }) catch |e| switch (e) {
+                    error.WouldBlock => return error.SessionBusy,
+                    else => return e,
+                };
+            },
+            else => return err,
+        };
+        errdefer file.close(io);
+        const st = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+        if (st.kind != .file or st.nlink != 1 or st.inode != (try file.stat(io)).inode) return error.InvalidSessionLock;
+        self.io = io;
+        self.file = file;
+    }
 };
 
 pub const Session = struct {
@@ -29,12 +115,46 @@ pub const Session = struct {
     context: compressor.Context = .{},
     journal: recovery.Journal = .{},
     needs_reload: bool = false,
+    turn: Turn = .{},
+    version: ?Version = null,
+    origin: ?[]const u8 = null,
+
+    /// An idle UI holds no lock. Reject its stale copy before sending a new
+    /// prompt or executing tools if another writer advanced the transcript.
+    pub fn beginTurn(self: *Session, io: Io, dir: []const u8) !void {
+        if (self.needs_reload) return error.SessionReloadRequired;
+        if (self.turn.file != null) return;
+        try self.turn.acquire(io, self.id);
+        errdefer self.turn.release();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/{s}.jsonl", .{ dir, self.id });
+        const disk: ?Version = if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st|
+            Version.fromStat(st)
+        else |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (!std.meta.eql(self.version, disk)) {
+            self.needs_reload = true;
+            return error.SessionReloadRequired;
+        }
+    }
+
+    pub fn restore(self: *Session, gpa: std.mem.Allocator, saved: Loaded) !void {
+        const origin = if (saved.cwd) |d| try gpa.dupe(u8, d) else null;
+        if (self.origin) |old| gpa.free(old);
+        self.origin = origin;
+        self.version = saved.version;
+        self.needs_reload = false;
+        for (saved.messages) |m| try self.appendMessage(gpa, m);
+    }
 
     // Another process can reconcile the journal as soon as we release it.
     // This in-memory history must never overwrite that newer transcript.
     pub fn interrupt(self: *Session) void {
         if (self.journal.file != null) self.needs_reload = true;
         self.journal.close();
+        self.turn.release();
     }
 
     pub fn init(id: []const u8) Session {
@@ -131,6 +251,7 @@ pub const Session = struct {
 
     pub fn clear(self: *Session, gpa: std.mem.Allocator) void {
         self.journal.close();
+        self.turn.release();
         freeArchivedMessages(gpa, self.archive.items);
         for (self.active_only.items) |content| gpa.free(content);
         self.messages.clearRetainingCapacity();
@@ -140,7 +261,9 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session, gpa: std.mem.Allocator) void {
+        if (self.origin) |dir| gpa.free(dir);
         self.journal.close();
+        self.turn.release();
         freeArchivedMessages(gpa, self.archive.items);
         for (self.active_only.items) |content| gpa.free(content);
         self.messages.deinit(gpa);
@@ -148,15 +271,13 @@ pub const Session = struct {
         self.active_only.deinit(gpa);
     }
 
-    pub fn writeJsonl(self: *const Session, w: *std.Io.Writer) !void {
-        try writeMessagesJsonl(w, self.archiveItems());
-    }
-
     /// Publish a complete, loadable transcript in a single same-directory rename.
     pub fn persist(self: *Session, io: std.Io, sessions_dir: []const u8) !void {
         if (self.needs_reload) return error.SessionReloadRequired;
         errdefer self.interrupt();
         if (!isSafeSessionId(self.id)) return error.InvalidSessionId;
+        try self.beginTurn(io, sessions_dir);
+        defer self.turn.release();
         const history = self.archiveItems();
         if (history.len == 0 or !isFinalReply(history[history.len - 1])) return error.InvalidSessionLog;
         var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -176,12 +297,16 @@ pub const Session = struct {
         defer pending.deinit(io);
         var buf: [4096]u8 = undefined;
         var fw = pending.file.writer(io, &buf);
-        try self.writeJsonl(&fw.interface);
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const origin = self.origin orelse try currentDirectory(io, &dir_buf);
+        try writeMessagesJsonl(&fw.interface, history, origin);
         try fw.interface.flush();
         if (fw.logicalPos() > max_session_jsonl_bytes) return error.SessionTooLarge;
         try pending.file.sync(io);
         if (self.journal.file == null) try recovery.requireClear(io, sessions_dir, self.id);
+        const published = Version.fromStat(try pending.file.stat(io));
         try pending.replace(io);
+        self.version = published;
         // A crash between these operations leaves a conservative warning.
         // A different session or a stale TUI view cannot clear this run.
         self.journal.remove(sessions_dir, self.id) catch |err| {
@@ -219,6 +344,11 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]S
     };
     defer dir.close(io);
 
+    // Reuse storage across logs and release parsed tool arguments after each row.
+    const buf = try std.heap.page_allocator.alloc(u8, jsonl_line_buffer_bytes);
+    defer std.heap.page_allocator.free(buf);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
@@ -235,8 +365,7 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]S
         const id_part = entry.name[0 .. entry.name.len - ".jsonl".len];
         if (!isSafeSessionId(id_part)) continue;
         const full = try std.fs.path.join(arena, &.{ sessions_dir, entry.name });
-        const st = cwd.statFile(io, full, .{}) catch continue;
-        const summary = summarizeFile(arena, io, full, id_part, st.mtime.toMilliseconds()) catch continue;
+        const summary = summarizeFile(arena, io, full, id_part, buf, &scratch) catch continue;
         try summaries.append(arena, summary);
     }
 
@@ -246,8 +375,13 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]S
 
 pub fn latestSessionId(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) !?[]const u8 {
     const all = try list(arena, io, sessions_dir);
-    if (all.len == 0) return null;
-    return all[0].id;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const here = try currentDirectory(io, &buf);
+    for (all) |item| {
+        const origin = item.cwd orelse continue;
+        if (std.mem.eql(u8, origin, here)) return item.id;
+    }
+    return null;
 }
 
 pub fn loadById(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8, id: []const u8) !Loaded {
@@ -259,38 +393,47 @@ pub fn loadById(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8, 
     };
 
     defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidSessionLog;
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.InvalidSessionLog;
     var reader = file.reader(io, &.{});
     const bytes = try reader.interface.allocRemaining(arena, .limited(max_session_jsonl_bytes));
     if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.InvalidSessionLog;
 
+    var origin: ?[]const u8 = null;
     var messages: std.ArrayList(llm.Message) = .empty;
     var it = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (it.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len == 0) continue;
-        try messages.append(arena, try parseMessageLine(arena, line));
+        try messages.append(arena, try parseMessageLine(arena, line, if (messages.items.len == 0) &origin else null));
     }
 
     if (messages.items.len == 0 or !isFinalReply(messages.items[messages.items.len - 1])) return error.InvalidSessionLog;
     return .{
         .id = try arena.dupe(u8, id),
         .messages = messages.items,
+        .cwd = origin,
+        .version = Version.fromStat(st),
     };
 }
 
-pub fn writeMessagesJsonl(w: *std.Io.Writer, messages: []const llm.Message) !void {
-    for (messages) |m| {
-        try writeMessageJson(w, m);
+/// Local metadata lives only on the first archive row, never in llm.Message.
+pub fn writeMessagesJsonl(w: *std.Io.Writer, messages: []const llm.Message, origin: ?[]const u8) !void {
+    for (messages, 0..) |m, i| {
+        try writeMessageJson(w, m, if (i == 0) origin else null);
         try w.writeByte('\n');
     }
 }
 
-fn writeMessageJson(w: *std.Io.Writer, m: llm.Message) !void {
+fn writeMessageJson(w: *std.Io.Writer, m: llm.Message, origin: ?[]const u8) !void {
     try w.writeAll("{\"role\":\"");
     try w.writeAll(@tagName(m.role));
     try w.writeAll("\",\"content\":");
     try jsonio.writeString(w, m.content);
+    if (origin) |dir| {
+        try w.writeAll(",\"cwd\":");
+        try jsonio.writeString(w, dir);
+    }
     if (m.tool_call_id) |cid| {
         try w.writeAll(",\"tool_call_id\":");
         try jsonio.writeString(w, cid);
@@ -312,20 +455,26 @@ fn writeMessageJson(w: *std.Io.Writer, m: llm.Message) !void {
     try w.writeByte('}');
 }
 
-fn summarizeFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, id: []const u8, mtime_ms: i64) !Summary {
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+fn summarizeFile(arena: std.mem.Allocator, io: Io, path: []const u8, id: []const u8, buf: []u8, scratch: *std.heap.ArenaAllocator) !Summary {
+    var file = try Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
     defer file.close(io);
-    const buf = try arena.alloc(u8, jsonl_line_buffer_bytes);
+    const st = try file.stat(io);
     var fr = file.reader(io, buf);
 
-    if ((try file.length(io)) > max_session_jsonl_bytes) return error.SessionTooLarge;
+    if (st.size > max_session_jsonl_bytes) return error.SessionTooLarge;
     var complete = false;
     var count: usize = 0;
+    var origin: ?[]const u8 = null;
     var first_user_summary: []const u8 = "";
     while (try readJsonLine(&fr.interface)) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len == 0) continue;
-        const msg = try parseMessageLine(arena, line);
+        defer _ = scratch.reset(.retain_capacity);
+        const msg = try parseMessageLine(scratch.allocator(), line, if (count == 0) &origin else null);
+        // The parsed string may borrow from the reader's refillable buffer.
+        if (count == 0) {
+            if (origin) |path_value| origin = try arena.dupe(u8, path_value);
+        }
         count += 1;
         complete = isFinalReply(msg);
         if (first_user_summary.len == 0 and msg.role == .user) {
@@ -335,19 +484,21 @@ fn summarizeFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, id: []c
     if (!complete) return error.InvalidSessionLog;
     return .{
         .id = try arena.dupe(u8, id),
-        .mtime_ms = mtime_ms,
+        .mtime_ms = st.mtime.toMilliseconds(),
         .message_count = count,
         .first_user_summary = first_user_summary,
+        .cwd = origin,
     };
 }
 
-fn parseMessageLine(arena: std.mem.Allocator, line: []const u8) !llm.Message {
+fn parseMessageLine(arena: std.mem.Allocator, line: []const u8, origin: ?*?[]const u8) !llm.Message {
     const RawCall = struct {
         id: []const u8,
         name: []const u8,
         arguments: []const u8 = "{}",
     };
     const Raw = struct {
+        cwd: ?[]const u8 = null,
         role: []const u8,
         content: []const u8 = "",
         tool_call_id: ?[]const u8 = null,
@@ -355,6 +506,7 @@ fn parseMessageLine(arena: std.mem.Allocator, line: []const u8) !llm.Message {
     };
     const parsed = std.json.parseFromSliceLeaky(Raw, arena, line, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidSessionLog;
+    if (origin) |dir| dir.* = parsed.cwd;
     const role = std.meta.stringToEnum(llm.Role, parsed.role) orelse return error.InvalidSessionLog;
     var calls: []llm.ToolCall = &.{};
     if (parsed.tool_calls.len > 0) {
@@ -401,7 +553,7 @@ fn summarizeContent(arena: std.mem.Allocator, content: []const u8) ![]const u8 {
 pub fn isSafeSessionId(id: []const u8) bool {
     if (id.len == 0 or id.len > 128) return false;
     if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
-    return std.mem.indexOfAny(u8, id, "/\\") == null;
+    return std.mem.indexOfAny(u8, id, "/\\\x00") == null;
 }
 
 fn readJsonLine(in: *std.Io.Reader) !?[]const u8 {
@@ -470,6 +622,12 @@ test "session: ignore empty, torn, and tool-only tails when choosing a session" 
         try std.testing.expectEqual(@as(?[]const u8, null), try latestSessionId(a, io, dir));
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "ok.jsonl", .data = user ++ answer ++ "\n" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try latestSessionId(a, io, dir));
+    const legacy = try loadById(a, io, dir, "ok");
+    var resumed = Session.init(legacy.id);
+    defer resumed.deinit(a);
+    try resumed.restore(a, legacy);
+    try resumed.persist(io, dir);
     try std.testing.expectEqualStrings("ok", (try latestSessionId(a, io, dir)).?);
 }
 
@@ -533,4 +691,44 @@ test "session: stale interactive history cannot overwrite an external recovery" 
     try std.testing.expectError(error.SessionReloadRequired, stale.persist(io, dir));
     const loaded = try loadById(a, io, dir, stale.id);
     try std.testing.expectEqualStrings("reconciled", loaded.messages[1].content);
+}
+
+test "session: turn lock serializes writers and an idle copy must reload after publish" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var live = Session.init("shared");
+    defer live.deinit(gpa);
+    live.turn.state_dir = dir;
+    try live.append(gpa, .assistant, "first");
+    try live.persist(io, dir);
+
+    var stale = Session.init(live.id);
+    defer stale.deinit(gpa);
+    stale.turn.state_dir = dir;
+    try stale.restore(gpa, try loadById(arena.allocator(), io, dir, live.id));
+    try live.beginTurn(io, dir);
+    try std.testing.expectError(error.SessionBusy, stale.beginTurn(io, dir));
+    try live.append(gpa, .assistant, "second");
+    try live.persist(io, dir);
+    try std.testing.expectError(error.SessionReloadRequired, stale.beginTurn(io, dir));
+    try std.testing.expect(stale.turn.file == null);
+    try live.beginTurn(io, dir);
+}
+
+test "session: reject a symlink in place of a stable turn lock" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.symLink(io, "other", "shared.turn.lock", .{});
+    var turn = Turn{ .state_dir = dir };
+    defer turn.release();
+    try std.testing.expectError(error.InvalidSessionLock, turn.acquire(io, "shared"));
 }

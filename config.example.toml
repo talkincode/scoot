@@ -98,6 +98,9 @@ cache_outputs = true
 [skills]
 enabled = true
 include_project_skills = true
+# Optional exact physical working directories for project skills. Omit to
+# allow all projects, or use [] for none. User skill paths are independent.
+# trusted_project_dirs = ["/home/me/project"]
 include_agents_skills = true
 extra_paths = []
 
