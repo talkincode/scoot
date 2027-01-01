@@ -273,12 +273,15 @@ pub const Session = struct {
 
     /// Publish a complete, loadable transcript in a single same-directory rename.
     pub fn persist(self: *Session, io: std.Io, sessions_dir: []const u8) !void {
+        try self.publish(io, sessions_dir, self.archiveItems(), true);
+    }
+
+    fn publish(self: *Session, io: Io, sessions_dir: []const u8, history: []const llm.Message, replace: bool) !void {
         if (self.needs_reload) return error.SessionReloadRequired;
         errdefer self.interrupt();
         if (!isSafeSessionId(self.id)) return error.InvalidSessionId;
         try self.beginTurn(io, sessions_dir);
         defer self.turn.release();
-        const history = self.archiveItems();
         if (history.len == 0 or !isFinalReply(history[history.len - 1])) return error.InvalidSessionLog;
         var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrint(&pathbuf, "{s}/{s}.jsonl", .{ sessions_dir, self.id });
@@ -305,7 +308,7 @@ pub const Session = struct {
         try pending.file.sync(io);
         if (self.journal.file == null) try recovery.requireClear(io, sessions_dir, self.id);
         const published = Version.fromStat(try pending.file.stat(io));
-        try pending.replace(io);
+        if (replace) try pending.replace(io) else try pending.link(io);
         self.version = published;
         // A crash between these operations leaves a conservative warning.
         // A different session or a stale TUI view cannot clear this run.
@@ -315,6 +318,28 @@ pub const Session = struct {
         };
     }
 };
+
+/// Read a completed archive under its turn lock. A fork belongs to the
+/// caller's directory even when the explicitly selected source is legacy or
+/// from another directory. Only transcript messages cross the boundary.
+pub fn fork(arena: std.mem.Allocator, io: Io, dir: []const u8, state_dir: []const u8, id: []const u8, current: ?*const Session) !Loaded {
+    var turn = Turn{ .state_dir = state_dir };
+    defer turn.release();
+    try turn.acquire(io, id);
+    try recovery.requireClear(io, dir, id);
+    const saved = try loadById(arena, io, dir, id);
+    // An idle TUI may have a newer unsaved tail or an older disk version.
+    if (current) |s| {
+        if (s.needs_reload or !std.meta.eql(s.version, @as(?Version, saved.version)) or
+            s.archiveItems().len != saved.messages.len) return error.SessionReloadRequired;
+    }
+    var branch = Session.init(try newId(arena, io, "fork"));
+    branch.turn.state_dir = state_dir;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    branch.origin = try arena.dupe(u8, try currentDirectory(io, &buf));
+    try branch.publish(io, dir, saved.messages, false);
+    return .{ .id = branch.id, .messages = saved.messages, .cwd = branch.origin, .version = branch.version.? };
+}
 
 fn isFinalReply(msg: llm.Message) bool {
     return msg.role == .assistant and msg.tool_calls.len == 0;
@@ -619,6 +644,7 @@ test "session: ignore empty, torn, and tool-only tails when choosing a session" 
     for (invalid) |data| {
         try tmp.dir.writeFile(io, .{ .sub_path = "bad.jsonl", .data = data });
         try std.testing.expectError(error.InvalidSessionLog, loadById(a, io, dir, "bad"));
+        try std.testing.expectError(error.InvalidSessionLog, fork(a, io, dir, dir, "bad", null));
         try std.testing.expectEqual(@as(?[]const u8, null), try latestSessionId(a, io, dir));
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "ok.jsonl", .data = user ++ answer ++ "\n" });
@@ -714,11 +740,60 @@ test "session: turn lock serializes writers and an idle copy must reload after p
     try stale.restore(gpa, try loadById(arena.allocator(), io, dir, live.id));
     try live.beginTurn(io, dir);
     try std.testing.expectError(error.SessionBusy, stale.beginTurn(io, dir));
+    try std.testing.expectError(error.SessionBusy, fork(arena.allocator(), io, dir, dir, live.id, null));
     try live.append(gpa, .assistant, "second");
     try live.persist(io, dir);
+    try std.testing.expectError(error.SessionReloadRequired, fork(arena.allocator(), io, dir, dir, stale.id, &stale));
     try std.testing.expectError(error.SessionReloadRequired, stale.beginTurn(io, dir));
     try std.testing.expect(stale.turn.file == null);
     try live.beginTurn(io, dir);
+}
+
+test "session: fork republishes only saved history under a fresh id, never replacing the source" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const legacy =
+        \\{"role":"user","content":"original"}
+        \\{"role":"assistant","content":"ok"}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.jsonl", .data = legacy });
+    const source = try loadById(a, io, dir, "source");
+    var current = Session.init(source.id);
+    defer current.deinit(gpa);
+    current.turn.state_dir = dir;
+    try current.restore(gpa, source);
+    // Even if a destination appears after the version check, publication must fail.
+    try std.testing.expectError(error.PathAlreadyExists, current.publish(io, dir, source.messages, false));
+    const branch = try fork(a, io, dir, dir, source.id, &current);
+    try branch.requireCurrentDirectory(io);
+    try std.testing.expect(!std.mem.eql(u8, source.id, branch.id));
+    try std.testing.expectEqualStrings(branch.id, (try latestSessionId(a, io, dir)).?);
+    var resumed = Session.init(branch.id);
+    defer resumed.deinit(gpa);
+    resumed.turn.state_dir = dir;
+    try resumed.restore(gpa, branch);
+    try resumed.append(gpa, .user, "next");
+    try resumed.append(gpa, .assistant, "fork only");
+    try resumed.persist(io, dir);
+    const saved = try loadById(a, io, dir, branch.id);
+    try std.testing.expectEqualStrings("original", saved.messages[0].content);
+    try std.testing.expectEqualStrings("fork only", saved.messages[3].content);
+    const original = try loadById(a, io, dir, source.id);
+    try std.testing.expectEqual(source.version, original.version);
+    try std.testing.expect(original.cwd == null);
+
+    try current.append(gpa, .user, "unsaved");
+    try std.testing.expectError(error.SessionReloadRequired, fork(a, io, dir, dir, current.id, &current));
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.pending", .data = "" });
+    try std.testing.expectError(error.RecoveryRequired, fork(a, io, dir, dir, current.id, null));
 }
 
 test "session: reject a symlink in place of a stable turn lock" {

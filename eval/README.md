@@ -12,6 +12,9 @@ python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
 python3 eval/p3_smoke.py
 python3 eval/p4_smoke.py
+python3 eval/p5_smoke.py
+python3 eval/fork_smoke.py
+python3 eval/profile_ab_test.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -38,6 +41,23 @@ The offline recovery suite kills a CLI process after a shell write, checks the m
 The offline P3 suite checks SSE null keepalives, reused tool indexes and rejection of ambiguous batches. It tests shell group cleanup on timeout and termination, masking of partial output and deadlines after both pipes close. It also covers concurrent turns, stale TUI sessions, `/clear`, physical directory matching, project skill trust and explicit resume of legacy transcripts. Pass a binary path to `python3 eval/p3_smoke.py` to test a separate build.
 
 The offline P4 suite exercises bounded stdio and HTTP MCP discovery, lazy reuse and zero connections in readonly mode. It checks request deadlines, context retry with preserved tool receipts, and redacted output recall with and without capture gaps. Include an optional binary path to test a separate build.
+
+The P5 suites check task deadlines and cumulative token limits, CLI and TUI session forks, and profile accounting against a scripted local model. For a separate build, pass the binary path to `p5_smoke.py` and `fork_smoke.py`, or use `profile_ab_test.py --bin /path/to/scoot`.
+
+## Compare tool profiles on a local model
+
+```sh
+python3 eval/profile_ab.py --model Qwen4-35B-A3B-4bit \
+  --base-url http://127.0.0.1:8900/v1 --trials 2 --timeout 150 > /tmp/scoot-ab.json
+```
+
+Repeat `--model` for another model on the same server. Each trial pairs `full` and `minimal` on a lookup, an exact edit and a two-file join. The order alternates by case and trial. Each attempt starts a fresh `scoot serve` with an isolated home and working directory, skills disabled, no MCP, temperature zero and an eight-turn limit. The timeout bounds each attempt in seconds. The grader checks the answer or the exact files on disk independently of the model’s claim.
+
+The runner accepts only a loopback HTTP Chat Completions endpoint. A local proxy leaves tool definitions intact and rejects an entire proposed batch before dispatch if it contains shell, HTTP, paths outside the fixtures or other unsupported operations. Only native file and search tools are allowed. These short tasks measure file work. Model warm-up and shared backend caches can affect results, so compare multiple trials before changing defaults.
+
+JSON contains per-attempt `tasks` and a `summary` grouped by model and profile. Accounting uses `serve` usage events and tool receipts. `uncached_per_success` divides all prompt tokens minus cached tokens **including failed attempts** by the number of passes. Seconds and repeats per success use the same denominator. Repeats count subsequent calls with the same tool and normalized JSON arguments within an attempt. The report omits arguments, answers and price estimates.
+
+Missing usage makes the affected totals `null`. Each task retains its last reported cumulative `observed_total` when available. Missing `prompt_tokens_details.cached_tokens` leaves cached and uncached counts unknown. Zero passes give `null` per-success metrics.
 
 ## Cases
 

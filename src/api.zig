@@ -109,6 +109,8 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
 
     state.agent_template = agent.Agent.initClient(&state.client);
     state.agent_template.max_turns = cfg.agent.max_turns;
+    state.agent_template.task_timeout_ms = cfg.agent.task_timeout_ms;
+    state.agent_template.max_total_tokens = cfg.agent.max_total_tokens;
     state.agent_template.tool_profile = options.tool_profile orelse try cfg.agent.toolProfile();
     state.agent_template.sessions_dir = cfg.dirs.sessions_dir;
     state.agent_template.cache_outputs = cfg.tools.cache_outputs;

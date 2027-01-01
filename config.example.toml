@@ -78,6 +78,10 @@ api_key_env = "OPENAI_API_KEY"
 # access is available. Existing permissions, configured skills and MCP still apply.
 tool_profile = "full"
 max_turns = 32
+# Per user request, across all model turns and tools. Zero disables each limit.
+task_timeout_ms = 0
+# Checked after each completion. Requires usage, includes cached input.
+max_total_tokens = 0
 compactor = "extractive"
 context_budget_bytes = 200000
 # Attach turn, context, token usage and elapsed time to the next tool round.

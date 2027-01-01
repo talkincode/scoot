@@ -9,7 +9,7 @@
 ## 核心特性
 
 - **Linux 静态单文件**。CI 检查 `x86_64-linux-musl` 和 `aarch64-linux-musl` 的精简版 `ReleaseSmall` 产物，每个上限 1,000,000 字节。这两种构建与 macOS 精简版默认省略栈展开表。调试时可加 `-Dstrip=false` 保留。
-- **内置纯 Zig 全屏 TUI**（`scoot` / `scoot tui`）：基于 POSIX `termios` 与 ANSI 转义零依赖实现，支持 SSE 实时流式输出（含 `reasoning_content` 思考流）、顶栏实时 token/吞吐速度显示、CJK 宽字符换行与滚动、内联单键工具确认（`[y]/[a]/[n]`）及 `/help`、`/clear`、`/model`、`/mode`、`/mcp`、`/vault`、`/usage`、`/skills`、`/sessions`、`/resume`、`/exit`。
+- **内置纯 Zig 全屏 TUI**（`scoot` / `scoot tui`）：基于 POSIX `termios` 与 ANSI 转义零依赖实现，支持 SSE 实时流式输出（含 `reasoning_content` 思考流）、顶栏实时 token/吞吐速度显示、CJK 宽字符换行与滚动、内联单键工具确认（`[y]/[a]/[n]`）及 `/help`、`/clear`、`/model`、`/mode`、`/mcp`、`/vault`、`/usage`、`/skills`、`/sessions`、`/resume`、`/fork`、`/exit`。
 - **顺手的 Unix CLI**：
   - 直接提问：`scoot "总结当前目录结构"`（免打 `-e`）
   - 管道输入：`git diff | scoot "写一条简洁的 commit message"`
@@ -51,7 +51,14 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 单轮执行返回 `3` 且标准错误含 `SessionSaveFailed` 时，回复已输出，但本轮上下文没有保存。请保留回复，核对上次保存的记录，避免自动重发。脚本应按明确的会话 ID 恢复，并确保每个会话同时只有一个写入者。
 
+用 `scoot session fork <id>` 离线分叉已完成的会话。命令输出新 ID，可用 `scoot --resume <新 ID>` 继续。在 TUI 输入 `/fork` 会立即切换到新会话。副本保留完整对话，绑定当前物理目录。原会话不变。输出缓存和临时审批不会复制。请先处理待恢复的工具操作。分叉不会复制、修改或回滚工作目录里的文件，也不会撤销外部请求。
+
 ## 长任务与回复恢复
+
+可在 `[agent]` 中为每次用户请求设置两项独立限制。两者默认均为 `0`，表示关闭。继续同一会话时，新请求重新计数。
+
+- `task_timeout_ms = 120000` 让所有模型轮次、重试等待和工具共用 120 秒。后端、Shell、HTTP 和 MCP 的超时取各自上限与剩余时间的较小值。计时从进入代理循环开始，启动时的预连接不计入。同步文件操作和人工审批返回后才检查是否超时。超时返回 `TaskTimeout`。
+- `max_total_tokens = 20000` 按后端每轮返回的用量累计输入和输出，含缓存输入、空回复和截断续写。缺少可核算的用量时返回 `TaskUsageUnavailable`。刚好用完可接受完整的最终回复。超额或耗尽后仍需调用工具或模型时返回 `TaskTokenBudgetExceeded`。请求发出前会限制生成长度，但当轮输入用量只能在响应后核对，实际计费可能超过上限。
 
 模型因输出上限截断正文时，Scoot 会自动续写。空回复会触发重试。每条回复最多追加两次请求，均计入 `max_turns`。续写期间禁用工具。包含工具调用的截断批次会在执行前报错。如果前面已有完成的批次，手动重试前请先核对它们的执行结果。
 
@@ -83,6 +90,8 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 ### 可选的精简工具配置
 
 使用 `--tool-profile minimal` 或在 `[agent]` 中设置 `tool_profile = "minimal"`，可缩短默认系统提示并减少内置工具。精简模式禁用 `outline` 和 `http_request`，非只读模式下还会禁用 `grep` 和 `glob`。原有权限、技能和 MCP 配置继续生效。要限制写入和 Shell 访问，请使用 `--readonly`。默认配置为 `full`，可用 `--tool-profile full` 临时恢复。
+
+可用 [同任务对照评测](../eval/README.md) 比较两种配置的通过率、每个成功任务的未缓存输入、耗时和重复操作次数。失败尝试也计入消耗。
 
 在 `[skills]` 下设置 `trusted_project_dirs = ["/absolute/physical/project"]`，仅在物理路径完全匹配时自动发现项目技能。设为 `[]` 可关闭项目自动发现，省略时沿用 `include_project_skills` 的行为。用户级技能和显式配置的额外路径不受影响。
 

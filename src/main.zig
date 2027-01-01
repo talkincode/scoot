@@ -23,6 +23,7 @@ const usage =
     \\  skills                  list discovered local skills
     \\  sessions [list]         list saved sessions
     \\  session show <id>       print one session transcript as JSONL
+    \\  session fork <id>       branch a saved session here and print its new ID
     \\  recover [list]          list sessions with unfinished tool runs
     \\  recover show <id>       inspect tool receipts as JSONL, verify unknown effects
     \\  recover ack <id>        discard receipts after verifying effects (offline)
@@ -79,6 +80,7 @@ const Command = union(enum) {
     skills,
     sessions_list,
     session_show: []const u8,
+    session_fork: []const u8,
     recover: struct { id: ?[]const u8 = null, ack: bool = false },
     audit_show: []const u8,
     config,
@@ -239,11 +241,16 @@ pub fn main(init: std.process.Init) !void {
             }
             return;
         },
-        .session_show => |id| {
-            const loaded = scoot.session.loadById(arena, io, cfg.dirs.sessions_dir, id) catch |err| {
+        .session_show, .session_fork => |id| {
+            const dir = cfg.dirs.sessions_dir;
+            const loaded = (if (opts.cmd == .session_fork)
+                scoot.session.fork(arena, io, dir, cfg.dirs.state_dir, id, null)
+            else
+                scoot.session.loadById(arena, io, dir, id)) catch |err| {
                 try err_out.print("error: cannot load session '{s}': {s}\n", .{ id, @errorName(err) });
                 die(err_out, 1);
             };
+            if (opts.cmd == .session_fork) return out.print("{s}\n", .{loaded.id});
             try scoot.session.writeMessagesJsonl(out, loaded.messages, loaded.cwd);
             return;
         },
@@ -503,12 +510,12 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
                 if (i + 1 < args.len and eql(args[i + 1], "list")) i += 1;
                 opts.cmd = .sessions_list;
             } else if (eql(arg, "session")) {
-                if (i + 2 >= args.len or !eql(args[i + 1], "show")) {
-                    try out.writeAll("error: usage: scoot session show <id>\n");
+                if (i + 2 >= args.len or (!eql(args[i + 1], "show") and !eql(args[i + 1], "fork"))) {
+                    try out.writeAll("error: usage: scoot session show|fork <id>\n");
                     return error.ExitUsage;
                 }
                 i += 2;
-                opts.cmd = .{ .session_show = args[i] };
+                opts.cmd = if (eql(args[i - 1], "fork")) .{ .session_fork = args[i] } else .{ .session_show = args[i] };
             } else if (eql(arg, "audit")) {
                 if (i + 2 >= args.len or !eql(args[i + 1], "show")) {
                     try out.writeAll("error: usage: scoot audit show <id>\n");
@@ -543,7 +550,7 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
     }
     if (opts.recover_id != null and (opts.resume_id != null or opts.continue_last or opts.cmd != .auto))
         return error.ExitUsage;
-    if (opts.cmd == .recover and (opts.prompt != null or opts.resume_id != null or opts.continue_last))
+    if ((opts.cmd == .recover or opts.cmd == .session_fork) and (opts.prompt != null or opts.resume_id != null or opts.continue_last))
         return error.ExitUsage;
     return opts;
 }
@@ -667,6 +674,8 @@ fn buildAgent(
 ) !scoot.agent.Agent {
     var ag = scoot.agent.Agent.initClient(&prep.client);
     ag.max_turns = cfg.agent.max_turns;
+    ag.task_timeout_ms = cfg.agent.task_timeout_ms;
+    ag.max_total_tokens = cfg.agent.max_total_tokens;
     ag.tool_profile = try cfg.agent.toolProfile();
     ag.sessions_dir = cfg.dirs.sessions_dir;
     ag.cache_outputs = cfg.tools.cache_outputs;
@@ -1193,6 +1202,8 @@ fn runSetup(out: *Io.Writer, arena: std.mem.Allocator, io: Io, home: []const u8)
         \\
         \\[agent]
         \\max_turns = 32
+        \\task_timeout_ms = 0
+        \\max_total_tokens = 0
         \\context_budget_bytes = 200000
         \\
         \\[tools]
@@ -1582,4 +1593,10 @@ test "parseArgs supports direct positional prompt, -y, -c, and subcommands" {
 
     const o2 = try parseArgs(a, &w, &.{ "scoot", "mcp" });
     try std.testing.expect(o2.cmd == .mcp);
+
+    const fork = try parseArgs(a, &w, &.{ "scoot", "session", "fork", "saved" });
+    try std.testing.expectEqualStrings("saved", fork.cmd.session_fork);
+    try std.testing.expectError(error.ExitUsage, parseArgs(a, &w, &.{ "scoot", "session", "fork" }));
+    try std.testing.expectError(error.ExitUsage, parseArgs(a, &w, &.{ "scoot", "session", "fork", "id", "extra" }));
+    try std.testing.expectError(error.ExitUsage, parseArgs(a, &w, &.{ "scoot", "-c", "session", "fork", "id" }));
 }

@@ -9,7 +9,7 @@
 //!   - Compact tool-call cards and inline single-key confirmation ([y]/[a]/[n])
 //!   - UTF-8 / CJK display-width-aware wrapping & viewport scrolling (PgUp/PgDn)
 //!   - Line editor with cursor movement, Ctrl-A/E/U/W, history (Up/Down)
-//!   - Slash commands: /help /clear /model /mode /mcp /skills /sessions /resume /exit
+//!   - Slash commands: /help /clear /model /mode /mcp /skills /sessions /resume /fork /exit
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("agent.zig");
@@ -136,7 +136,7 @@ pub fn run(ctx: *Context) !void {
     defer ui.deinit();
 
     // Seed welcome notice or restored session messages.
-    try ui.seedFromSession();
+    try ui.seedFromSession("Resumed");
 
     // Wire EventSink and interactive ConfirmHook to this TUI.
     const sink = agent.EventSink{ .ctx = &ui, .emitFn = UiState.onAgentEvent };
@@ -395,7 +395,7 @@ const UiState = struct {
         self.secret_buf.deinit(gpa);
     }
 
-    fn seedFromSession(self: *UiState) !void {
+    fn seedFromSession(self: *UiState, action: []const u8) !void {
         var restored: usize = 0;
         for (self.ctx.sess.items()) |m| {
             switch (m.role) {
@@ -427,7 +427,7 @@ const UiState = struct {
             try self.addBlock(.notice, "Welcome", msg);
         } else {
             var buf: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "Resumed session {s} ({d} messages).", .{ self.ctx.sess.id, restored }) catch "Session resumed.";
+            const msg = std.fmt.bufPrint(&buf, "{s} session {s} ({d} messages).", .{ action, self.ctx.sess.id, restored }) catch "Session resumed.";
             try self.addBlock(.notice, "Session", msg);
         }
     }
@@ -640,6 +640,7 @@ const UiState = struct {
                 \\/skills                List loaded skills
                 \\/sessions              List recent saved sessions
                 \\/resume <id>           Load a saved session
+                \\/fork                  Branch this saved session and switch to it
                 \\/exit                  Save session and quit
                 \\
                 \\Keys: Enter=send, Alt+Enter/Ctrl-J=newline, PgUp/PgDn=scroll, Ctrl-T=think, Up/Down=history, Ctrl-C=clear/quit
@@ -790,6 +791,20 @@ const UiState = struct {
             try self.addBlock(.notice, "Sessions", aw.written());
             return;
         }
+        if (std.mem.eql(u8, cmd, "/fork")) {
+            const sess = self.ctx.sess;
+            if (arg.len != 0 or sess.version == null) {
+                try self.addBlock(.err, "Fork", "Use /fork on a saved session.");
+                return;
+            }
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const branch = session.fork(arena_state.allocator(), self.ctx.io, self.ctx.sessions_dir, self.ctx.cfg.dirs.state_dir, sess.id, sess) catch |err| {
+                try self.addBlock(.err, "Fork", @errorName(err));
+                return;
+            };
+            return self.switchSession(branch, "Forked");
+        }
         if (std.mem.eql(u8, cmd, "/resume")) {
             const target = std.mem.trim(u8, arg, " \t");
             if (target.len == 0) {
@@ -811,12 +826,7 @@ const UiState = struct {
                 try self.addBlock(.err, "Resume", msg);
                 return;
             };
-            const id = try gpa.dupe(u8, loaded.id);
-            self.replaceSession(id);
-            try self.ctx.sess.restore(gpa, loaded);
-            self.clearBlocks();
-            try self.seedFromSession();
-            return;
+            return self.switchSession(loaded, "Resumed");
         }
 
         var buf: [128]u8 = undefined;
@@ -1166,6 +1176,14 @@ const UiState = struct {
         return false;
     }
 
+    fn switchSession(self: *UiState, loaded: session.Loaded, action: []const u8) !void {
+        const gpa = self.ctx.gpa;
+        self.replaceSession(try gpa.dupe(u8, loaded.id));
+        try self.ctx.sess.restore(gpa, loaded);
+        self.clearBlocks();
+        try self.seedFromSession(action);
+    }
+
     fn replaceSession(self: *UiState, id: []const u8) void {
         const sess = self.ctx.sess;
         sess.deinit(self.ctx.gpa);
@@ -1173,6 +1191,7 @@ const UiState = struct {
         sess.* = session.Session.init(id);
         sess.turn.state_dir = self.ctx.cfg.dirs.state_dir;
         if (self.ctx.ag.audit) |logger| logger.setContext(id, null);
+        self.ctx.ag.session_auto_approve = false;
         self.ctx.ag.usage = .{};
         self.ctx.ag.last_turn_prompt_tokens = 0;
     }
@@ -1850,6 +1869,47 @@ fn formatToolResultCompact(arena: std.mem.Allocator, raw_out: []const u8, max_wi
     }
     try out.appendSlice(arena, "…");
     return out.items;
+}
+
+test "tui: /fork drops session approval only after a successful switch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cfg = config.Config{ .dirs = try @import("paths.zig").Paths.fromHome(arena.allocator(), dir) };
+    try cfg.dirs.ensure(io);
+    var ag = agent.Agent.initGuard(io);
+    ag.session_auto_approve = true;
+    var sess = session.Session.init(try gpa.dupe(u8, "source"));
+    defer gpa.free(sess.id);
+    defer sess.deinit(gpa);
+    sess.turn.state_dir = cfg.dirs.state_dir;
+    var ctx = Context{
+        .gpa = gpa,
+        .arena = arena.allocator(),
+        .io = io,
+        .env = undefined,
+        .cfg = &cfg,
+        .client = undefined,
+        .ag = &ag,
+        .sess = &sess,
+        .vault = undefined,
+        .sessions_dir = cfg.dirs.sessions_dir,
+    };
+    var ui = UiState.init(&ctx, -1, -1, undefined);
+    defer ui.deinit();
+    try ui.handleSlash("/fork");
+    try std.testing.expectEqualStrings("source", sess.id);
+    try std.testing.expect(ag.session_auto_approve);
+    try sess.append(gpa, .assistant, "saved");
+    try sess.persist(io, ctx.sessions_dir);
+    try ui.handleSlash("/fork");
+    try std.testing.expect(std.mem.startsWith(u8, sess.id, "fork-"));
+    try std.testing.expect(!ag.session_auto_approve);
 }
 
 test "tui: utf8 display width and wrapping handle ASCII and CJK cleanly" {

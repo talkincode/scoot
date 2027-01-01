@@ -73,6 +73,9 @@ python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
 python3 eval/p3_smoke.py
 python3 eval/p4_smoke.py
+python3 eval/p5_smoke.py
+python3 eval/fork_smoke.py
+python3 eval/profile_ab_test.py
 
 # 6. CLI smoke — matches CI `zig build run -- --version`.
 step "CLI smoke (--version)"
