@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **Linux 静态单文件**。CI 检查 `x86_64-linux-musl` 和 `aarch64-linux-musl` 的精简版 `ReleaseSmall` 产物，每个上限 1,000,000 字节。这两种构建与 macOS 精简版默认省略栈展开表。调试时可加 `-Dstrip=false` 保留。
+- **Linux 静态单文件**。CI 检查 `x86_64-linux-musl` 和 `aarch64-linux-musl` 的精简版 `ReleaseSmall` 产物，每个上限 1,000,000 字节。这两种构建与 macOS 精简版默认省略栈展开表。调试时可加 `-Dstrip=false` 保留。这两种 Linux 构建还会启用完整链接时优化（LTO）。
 - **内置纯 Zig 全屏 TUI**（`scoot` / `scoot tui`）：基于 POSIX `termios` 与 ANSI 转义零依赖实现，支持 SSE 实时流式输出（含 `reasoning_content` 思考流）、顶栏实时 token/吞吐速度显示、CJK 宽字符换行与滚动、内联单键工具确认（`[y]/[a]/[n]`）及 `/help`、`/clear`、`/model`、`/mode`、`/mcp`、`/vault`、`/usage`、`/skills`、`/sessions`、`/resume`、`/fork`、`/exit`。
 - **顺手的 Unix CLI**：
   - 直接提问：`scoot "总结当前目录结构"`（免打 `-e`）
@@ -45,7 +45,7 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 使用 Zig 0.17.0、Android NDK 28.2.13676358 执行 `make android-arm64`，产物为 `zig-out/android-arm64/bin/scoot`，通过系统的 `/system/bin/linker64` 动态链接 bionic。Linux musl 的静态产物和体积预算单独验证。详见 [Android 构建及单轮 CLI 约定](android.md)。
 
-`scoot -c` 只续聊当前物理目录最近保存的会话，找不到时新建。指向同一目录的符号链接共享会话范围。跨目录请用 `--resume <id>`，工具在当前目录执行，会话仍归属原目录。缺少目录信息的旧记录需先显式续聊并保存，绑定当前目录后才能用 `-c` 选中。
+`scoot -c` 只续聊当前物理目录最近保存的会话，找不到时新建。指向同一目录的符号链接共享会话范围。跨目录请用 `--resume <id>`，工具在当前目录执行，会话仍归属原目录。缺少目录信息的旧记录需先显式续聊并保存，绑定当前目录后才能用 `-c` 选中。列表、续聊和查看会话共用 10 MiB 的 JSONL 文件上限，单行可以超过 1 MiB。读取列表遇到 I/O 错误时会报错，避免误续旧会话。
 
 每轮对话（含纯文本回复）持有 `state/<id>.turn.lock` 直到保存完毕。锁文件会保留，与恢复日志 `.pending` 分开。遇到 `SessionBusy` 请等当前轮结束。遇到 `SessionReloadRequired` 请在 TUI 用 `/resume <id>` 重新加载，或用 `--resume <id>` 重新启动。TUI 的 `/clear` 会在当前目录新建会话，保留原记录。
 
@@ -68,6 +68,8 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 Scoot 忽略 SSE 的 `data: null` 保活事件，优先按调用 ID 合并工具调用片段，只在归属唯一时按 `index` 匹配。如果片段归属有歧义，整批调用都会在执行前被拒绝。
 
+每次请求只支持一个候选。请省略 `extra_body` 中的 `n` 或设为整数 `1`。候选的 `index` 可省略或为整数 `0`，同一候选仍可调用多个工具。JSON 回复即使来自流式请求，也必须有有效的 `finish_reason`。顶层 `error` 非空、多候选或结束后追加候选数据都会阻止工具执行。SSE 仍支持仅用 `[DONE]` 结束，以及 `choices` 为空数组的用量尾帧。出错前已显示的流式文本仍可见。
+
 `bash` 的超时限制覆盖输出读取和等待 Shell 退出，即使两个输出流都已关闭也有效。超时或输出超限时，Scoot 会终止命令所在的独立进程组。超时结果会保留已收集的标准输出和标准错误预览，限制长度并遮盖已知密钥。CLI 处理 SIGINT 或 SIGTERM 时会先清理进程组，无法确认终止时保留待核验记录。主动脱离进程组的子进程可能继续运行。Scoot 自身被 `SIGKILL` 强制结束时也无法清理命令。
 
 命令输出超过预览长度时，Scoot 显示脱敏首尾和省略量，正常退出的命令保留实际退出码。标准输出和标准错误合计最多缓存 2 MiB，超出时会在缓存里标明缺口。合计输出超过 32 MiB 时终止进程组，命令时限始终有效。
@@ -75,6 +77,8 @@ Scoot 忽略 SSE 的 `data: null` 保活事件，优先按调用 ID 合并工具
 工具输出过长时，预览中可能会出现 `[recall output_id=…]`。模型可用 `recall` 携带该 ID 搜索关键词，或按起始行号（从 1 开始）和行数回查，恢复同一会话后仍可用。缓存会遮盖已知密钥，以明文保存在 `state/sessions/<id>.outputs/`，每个会话最多 8 条，每条上限 2 MiB。条目 7 天后失效，该会话下次写入缓存时清理。在 `[tools]` 下设置 `cache_outputs = false` 可关闭缓存，已有文件和常规会话记录会保留。
 
 工具执行后，下一次模型请求会附带轮次、耗时和上下文占用估算。在 `[agent]` 下设置 `budget_feedback = false` 可关闭自动提示。模型仍可通过 `context_status` 查询状态，使用 `context_pin` 固定最多 4 组消息（合计 4,096 字节，序号 0 清空），或用 `context_compact` 提交至多 2,048 字节的摘要。压缩后仍可用 `recall` 查看原始会话记录。必须保留的消息超出预算时会返回 `ContextBudgetExceeded`。
+
+搜索会话时，`recall` 按 `query` 在命中位置附近摘录原文。`offset` 从 1 开始，表示原始消息序号，`limit` 默认返回 8 条命中，最多 20 条。若末尾出现 `... offset=N`，下次从 `N` 继续。也可指定 `seq` 和可选的 `query`，用 `context` 查看前后各最多 3 条消息。摘录最多 8,192 字节，设置历史预算时还受预算的三分之一及当前工具可用空间限制。指定 `output_id` 时仍按行分页。
 
 ### 恢复中断的工具调用
 

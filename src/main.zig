@@ -1468,8 +1468,11 @@ fn runServe(
                 try out.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
             }
         } else if (eql(req.method, "session.list")) {
-            const list = scoot.session.list(ra, io, cfg.dirs.sessions_dir) catch &.{};
-            try out.print("{{\"ok\":true,\"count\":{d}}}\n", .{list.len});
+            if (scoot.session.list(ra, io, cfg.dirs.sessions_dir)) |list| {
+                try out.print("{{\"ok\":true,\"count\":{d}}}\n", .{list.len});
+            } else |err| {
+                try out.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+            }
         } else {
             try out.writeAll("{\"ok\":false,\"error\":\"method_not_found\"}\n");
         }

@@ -380,7 +380,10 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]S
         const is_file = switch (entry.kind) {
             .file => true,
             .unknown => blk: {
-                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch break :blk false;
+                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => break :blk false,
+                    else => return err,
+                };
                 break :blk st.kind == .file;
             },
             else => false,
@@ -390,7 +393,11 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]S
         const id_part = entry.name[0 .. entry.name.len - ".jsonl".len];
         if (!isSafeSessionId(id_part)) continue;
         const full = try std.fs.path.join(arena, &.{ sessions_dir, entry.name });
-        const summary = summarizeFile(arena, io, full, id_part, buf, &scratch) catch continue;
+        // Do not silently select an older session on an I/O or allocation failure.
+        const summary = summarizeFile(arena, io, full, id_part, buf, &scratch) catch |err| switch (err) {
+            error.FileNotFound, error.InvalidSessionLog, error.SessionTooLarge => continue,
+            else => return err,
+        };
         try summaries.append(arena, summary);
     }
 
@@ -491,10 +498,13 @@ fn summarizeFile(arena: std.mem.Allocator, io: Io, path: []const u8, id: []const
     var count: usize = 0;
     var origin: ?[]const u8 = null;
     var first_user_summary: []const u8 = "";
-    while (try readJsonLine(&fr.interface)) |raw_line| {
+    while (true) {
+        // Release spill storage even for an interrupted or malformed long row.
+        defer _ = scratch.reset(.{ .retain_with_limit = buf.len });
+        const raw_line = try readJsonLine(&fr.interface, scratch.allocator(), @intCast(st.size)) orelse break;
+        if (fr.logicalPos() > max_session_jsonl_bytes) return error.SessionTooLarge;
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len == 0) continue;
-        defer _ = scratch.reset(.retain_capacity);
         const msg = try parseMessageLine(scratch.allocator(), line, if (count == 0) &origin else null);
         // The parsed string may borrow from the reader's refillable buffer.
         if (count == 0) {
@@ -529,8 +539,10 @@ fn parseMessageLine(arena: std.mem.Allocator, line: []const u8, origin: ?*?[]con
         tool_call_id: ?[]const u8 = null,
         tool_calls: []const RawCall = &.{},
     };
-    const parsed = std.json.parseFromSliceLeaky(Raw, arena, line, .{ .ignore_unknown_fields = true }) catch
-        return error.InvalidSessionLog;
+    const parsed = std.json.parseFromSliceLeaky(Raw, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidSessionLog,
+    };
     if (origin) |dir| dir.* = parsed.cwd;
     const role = std.meta.stringToEnum(llm.Role, parsed.role) orelse return error.InvalidSessionLog;
     var calls: []llm.ToolCall = &.{};
@@ -556,7 +568,7 @@ fn summarizeContent(arena: std.mem.Allocator, content: []const u8) ![]const u8 {
     const max_bytes = 120;
     var out: std.ArrayList(u8) = .empty;
     var last_space = false;
-    for (content) |c| {
+    for (content, 0..) |c, i| {
         const is_space = c == ' ' or c == '\t' or c == '\r' or c == '\n';
         if (is_space) {
             if (out.items.len == 0 or last_space) continue;
@@ -566,7 +578,8 @@ fn summarizeContent(arena: std.mem.Allocator, content: []const u8) ![]const u8 {
             try out.append(arena, c);
             last_space = false;
         }
-        if (out.items.len >= max_bytes) {
+        if (out.items.len == max_bytes and i + 1 < content.len) {
+            while (!std.unicode.utf8ValidateSlice(out.items)) _ = out.pop();
             try out.appendSlice(arena, "...");
             break;
         }
@@ -581,8 +594,20 @@ pub fn isSafeSessionId(id: []const u8) bool {
     return std.mem.indexOfAny(u8, id, "/\\\x00") == null;
 }
 
-fn readJsonLine(in: *std.Io.Reader) !?[]const u8 {
+fn readJsonLine(in: *Io.Reader, scratch: std.mem.Allocator, file_size: usize) !?[]const u8 {
     const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
+        error.StreamTooLong => {
+            // Only a row larger than the shared read buffer needs extra storage.
+            // The file's checked size bounds the entire row, including its newline.
+            var row = Io.Writer.fixed(try scratch.alloc(u8, file_size));
+            _ = in.streamDelimiter(&row, '\n') catch |e| switch (e) {
+                error.EndOfStream => return error.InvalidSessionLog,
+                error.WriteFailed => return error.SessionTooLarge,
+                else => return e,
+            };
+            in.toss(1);
+            return row.buffered();
+        },
         error.EndOfStream => {
             if (in.bufferedLen() != 0) return error.InvalidSessionLog;
             return null;
@@ -655,6 +680,54 @@ test "session: ignore empty, torn, and tool-only tails when choosing a session" 
     try resumed.restore(a, legacy);
     try resumed.persist(io, dir);
     try std.testing.expectEqualStrings("ok", (try latestSessionId(a, io, dir)).?);
+}
+
+test "session: list and continue support long tool arguments and replies without accepting torn rows" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const large = try a.alloc(u8, jsonl_line_buffer_bytes + 1);
+    @memset(large, 'x');
+
+    var sess = Session.init("large");
+    defer sess.deinit(a);
+    try sess.append(a, .user, "query");
+    const args = try std.fmt.allocPrint(a, "{{\"path\":\"f\",\"content\":\"{s}\"}}", .{large});
+    try sess.appendAssistantToolCalls(a, "", &.{.{ .id = "tc", .name = "file_write", .arguments = args }});
+    try sess.appendToolResult(a, "tc", "ok");
+    try sess.append(a, .assistant, large);
+    try sess.persist(io, dir);
+    const stored = try loadById(a, io, dir, sess.id);
+    try std.testing.expectEqualStrings(args, stored.messages[1].tool_calls[0].arguments);
+    try std.testing.expectEqualStrings(large, stored.messages[3].content);
+    const entries = try list(a, io, dir);
+    try std.testing.expectEqual(1, entries.len);
+    try std.testing.expectEqual(4, entries[0].message_count);
+    try std.testing.expectEqualStrings("query", entries[0].first_user_summary);
+    try std.testing.expectEqualStrings(sess.id, (try latestSessionId(a, io, dir)).?);
+
+    const torn = try std.fmt.allocPrint(a, "{{\"role\":\"assistant\",\"content\":\"{s}\"}}", .{large});
+    try tmp.dir.writeFile(io, .{ .sub_path = "large.jsonl", .data = torn });
+    try std.testing.expectEqual(0, (try list(a, io, dir)).len);
+}
+
+test "session: allocation failures are distinct from malformed logs" {
+    try std.testing.expectError(error.OutOfMemory, parseMessageLine(std.testing.failing_allocator, "{\"role\":\"user\",\"content\":\"a\\nb\"}", null));
+}
+
+test "session: keep complete UTF-8 characters at the title boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix: [118]u8 = @splat('x');
+    try std.testing.expectEqualStrings(prefix ++ "...", try summarizeContent(a, prefix ++ "中文"));
+    try std.testing.expectEqualStrings(prefix[0..117] ++ "好", try summarizeContent(a, prefix[0..117] ++ "好"));
+    try std.testing.expectEqualStrings(prefix ++ "...", try summarizeContent(a, prefix ++ "🐛!"));
 }
 
 test "session: oversize writes preserve the previous transcript and clean up staging files" {

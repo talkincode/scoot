@@ -778,7 +778,8 @@ const UiState = struct {
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            const list = session.list(arena, self.ctx.io, self.ctx.sessions_dir) catch &.{};
+            const list = session.list(arena, self.ctx.io, self.ctx.sessions_dir) catch |err|
+                return self.addBlock(.err, "Sessions", @errorName(err));
             if (list.len == 0) {
                 try self.addBlock(.notice, "Sessions", "No saved sessions found.");
                 return;

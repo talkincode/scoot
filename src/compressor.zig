@@ -163,36 +163,69 @@ fn utf8Prefix(text: []const u8, limit: usize) []const u8 {
     return text[0..n];
 }
 
-/// Build a new view off to the side. Failure leaves the prior view intact.
-fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Options, extractive: bool) !bool {
-    const archive = sess.archive.items;
+const first_limit = 1024;
+
+const Retained = struct {
+    first: usize,
+    prefix: usize,
+    user: usize,
+    receipt: usize,
+
+    fn bytes(self: Retained, archive: []const Message, state: Context) usize {
+        var required: usize = 0;
+        for (archive, 0..) |m, i| {
+            if (i < self.prefix or i == self.user or i == self.receipt or state.pinned(i)) {
+                required += if (state.clip_first and i == self.first and !state.pinned(i)) first_limit else historyBytes(archive[i..][0..1]);
+            } else if (i == state.summary) required += m.content.len;
+        }
+        return required;
+    }
+};
+
+fn retained(sess: *const session.Session) Retained {
+    const archive = sess.archiveItems();
     const n = archive.len;
     var prefix: usize = 0;
     while (prefix < n and archive[prefix].role == .system) prefix += 1;
     const first = prefix;
     if (prefix < n and archive[prefix].role == .user) prefix += 1;
-    if (n <= prefix) return false;
     var latest = n;
     while (latest > prefix and archive[latest - 1].role != .user) latest -= 1;
     const user = if (latest > prefix) latest - 1 else n;
     // The one-shot recovery note immediately precedes the verification prompt.
     // Never let a successful response discard unseen unknown outcomes.
     const receipt = if (sess.journal.recovering and user > 0 and user < n) user - 1 else n;
+    return .{ .first = first, .prefix = prefix, .user = user, .receipt = receipt };
+}
+
+/// Use the same per-result allowance as rebuild before formatting a recall
+/// page. Prefix clipping afterwards could hide both the hit and its cursor.
+pub fn toolResultBudget(sess: *const session.Session, target: usize) usize {
+    const archive = sess.archiveItems();
+    const call = archive[sess.context.group..][0..1];
+    const room = target -| retained(sess).bytes(archive, sess.context) -| historyBytes(call);
+    return room / @max(1, call[0].tool_calls.len);
+}
+
+/// Build a new view off to the side. Failure leaves the prior view intact.
+fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Options, extractive: bool) !bool {
+    const archive = sess.archive.items;
+    const n = archive.len;
+    const keep = retained(sess);
+    const prefix = keep.prefix;
+    const first = keep.first;
+    const user = keep.user;
+    const receipt = keep.receipt;
+    if (n <= prefix) return false;
 
     var next = state;
     const summary = state.summary orelse n;
     const notice = "\n[truncated; use recall]";
-    const first_limit = 1024;
     var marker_limit: usize = 0;
     if (opts) |options| {
         var target = options.target_budget_bytes orelse std.math.maxInt(usize);
         const before = historyBytes(sess.items());
-        var required: usize = 0;
-        for (archive, 0..) |m, i| {
-            if (i < prefix or i == user or i == receipt or state.pinned(i)) {
-                required += if (next.clip_first and i == first and !state.pinned(i)) first_limit else historyBytes(archive[i..][0..1]);
-            } else if (i == summary) required += m.content.len;
-        }
+        var required = keep.bytes(archive, state);
         if (options.on_overflow) {
             // The 65% shrink target is advisory. A retry must retain the
             // latest tool batch, including evidence of completed writes when

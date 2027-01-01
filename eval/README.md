@@ -15,6 +15,8 @@ python3 eval/p4_smoke.py
 python3 eval/p5_smoke.py
 python3 eval/fork_smoke.py
 python3 eval/profile_ab_test.py
+python3 eval/p6_protocol_smoke.py
+python3 eval/p6_history_smoke.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -43,6 +45,8 @@ The offline P3 suite checks SSE null keepalives, reused tool indexes and rejecti
 The offline P4 suite exercises bounded stdio and HTTP MCP discovery, lazy reuse and zero connections in readonly mode. It checks request deadlines, context retry with preserved tool receipts, and redacted output recall with and without capture gaps. Include an optional binary path to test a separate build.
 
 The P5 suites check task deadlines and cumulative token limits, CLI and TUI session forks, and profile accounting against a scripted local model. For a separate build, pass the binary path to `p5_smoke.py` and `fork_smoke.py`, or use `profile_ab_test.py --bin /path/to/scoot`.
+
+The P6 suites use a loopback gateway. `p6_protocol_smoke.py` checks JSON and SSE completion, error handling and single-choice execution. `p6_history_smoke.py` checks long session rows, UTF-8 titles and paged recall after compaction. Each accepts an optional binary path as its first argument.
 
 ## Compare tool profiles on a local model
 

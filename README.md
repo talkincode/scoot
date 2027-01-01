@@ -8,7 +8,7 @@ No Node, no Python, no runtime dependencies — copy a single static binary to y
 
 ## Highlights
 
-- **Static Linux CLI**. CI checks that stripped `ReleaseSmall` binaries for `x86_64-linux-musl` and `aarch64-linux-musl` each fit in 1,000,000 bytes. These builds and stripped macOS releases omit unwind tables. Use `-Dstrip=false` for debugging.
+- **Static Linux CLI**. CI checks that stripped `ReleaseSmall` binaries for `x86_64-linux-musl` and `aarch64-linux-musl` each fit in 1,000,000 bytes. These builds and stripped macOS releases omit unwind tables. Use `-Dstrip=false` for debugging. Both stripped Linux targets also use full link-time optimization (LTO) in this mode.
 - **Built-in Raw-Mode TUI** (`scoot` / `scoot tui`): zero-dependency POSIX `termios` full-screen interface with live SSE streaming (including `reasoning_content`), live header token/speed counters, scrollable CJK-aware viewport, inline `[y]/[a]/[n]` tool confirmation, and `/help`, `/clear`, `/model`, `/mode`, `/mcp`, `/vault`, `/usage`, `/skills`, `/sessions`, `/resume`, `/fork`, `/exit`.
 - **Ergonomic Unix CLI**:
   - Direct prompt: `scoot "summarize this repo"`
@@ -45,7 +45,7 @@ git diff | ./zig-out/bin/scoot "review these changes"
 
 Use `make android-arm64` with Zig 0.17.0 and Android NDK 28.2.13676358 for a bionic PIE executable at `zig-out/android-arm64/bin/scoot`. The Linux musl size and static-linking targets are separate. See [Android builds and the one-shot CLI contract](docs/android.md).
 
-`scoot -c` continues the latest session saved for the current physical directory, or starts a new one if none matches. Symlink aliases share a directory. Use `--resume <id>` across directories. Tools run in the current directory and the session keeps its original directory. For older transcripts without a directory, explicitly resume and save once to bind them to the current directory before using `-c`.
+`scoot -c` continues the latest session saved for the current physical directory, or starts a new one if none matches. Symlink aliases share a directory. Use `--resume <id>` across directories. Tools run in the current directory and the session keeps its original directory. For older transcripts without a directory, explicitly resume and save once to bind them to the current directory before using `-c`. Listing, continuing and viewing sessions share a 10 MiB limit per JSONL file, including rows larger than 1 MiB. Listing reports I/O errors so a failed read cannot silently select an older session.
 
 Each turn holds `state/<id>.turn.lock` through the save, even for text-only replies. The lock file stays in place, separate from the `.pending` recovery journal. On `SessionBusy`, wait for the active turn to finish. On `SessionReloadRequired`, reload with `/resume <id>` in the TUI or restart with `--resume <id>`. In the TUI, `/clear` starts a new local session and preserves the previous transcript.
 
@@ -68,6 +68,8 @@ Temporary HTTP 429, 500, 502, 503 and 504 responses can trigger up to two retrie
 
 Scoot ignores SSE `data: null` keepalives and matches tool fragments by call ID, using `index` only when the match is unambiguous. An ambiguous fragment rejects the whole batch before any call runs.
 
+Use one candidate per request. Omit `n` from `extra_body` or set it to the integer `1`. The choice index may be absent or the integer `0`. A single choice can still call multiple tools. JSON replies require a valid `finish_reason`, including when a streaming request receives JSON. A non-null top-level `error`, extra choices or choice data after a finish reason prevent tool execution. SSE still accepts a final `[DONE]` alone and usage trailers with empty `choices`. Text already streamed before an error stays visible.
+
 The `bash` timeout covers output collection and waiting for the shell to exit, even after both output streams close. On timeout or output overflow, Scoot kills the command's process group. Timeout results include a bounded preview of captured stdout and stderr with known secrets masked. When the CLI handles `SIGINT` or `SIGTERM`, it cleans up the group before exiting. An unconfirmed shutdown leaves a pending tool receipt for inspection. Processes that leave the group can survive, as can commands running when Scoot itself receives `SIGKILL`.
 
 Long command previews show redacted head and tail excerpts, omitted amounts and the actual exit code when the command exits normally. The cache keeps up to 2 MiB of combined stdout and stderr with an explicit gap for missing bytes. Scoot terminates the group above 32 MiB of combined output. The time limit still applies.
@@ -75,6 +77,8 @@ Long command previews show redacted head and tail excerpts, omitted amounts and 
 Clipped tool output can include a `[recall output_id=…]` marker. The model can use `recall` with that ID plus a query or a 1-based line offset and limit, including after resume. Scoot masks known secrets and stores up to eight plaintext outputs of up to 2 MiB each under `state/sessions/<id>.outputs/`. Entries expire after seven days and are removed on the next cache write for that session. Set `cache_outputs = false` under `[tools]` to disable this cache. This leaves existing files and normal session history in place.
 
 After tools run, the next model request includes the turn count, elapsed time and estimated context use. Set `budget_feedback = false` in `[agent]` to hide this automatic note. The model can still call `context_status`, pin up to four message groups with `context_pin` (4,096 bytes total, sequence 0 clears pins), or summarize older turns with `context_compact` (up to 2,048 bytes). Compaction preserves the original archive for `recall`. A context limit too small for required messages raises `ContextBudgetExceeded`.
+
+For transcript searches, `recall` shows an excerpt around each `query` match. The one-based `offset` is an original message number. The hit `limit` defaults to 8 and tops out at 20. If the page ends with `... offset=N`, resume at `N`. Use `seq` with an optional `query` to inspect one message and `context` for up to three neighbors on each side. Pages fit within 8,192 bytes, one third of any history budget and the space available for this tool result. With `output_id`, pagination still counts lines.
 
 ### Recover an interrupted tool run
 

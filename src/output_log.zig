@@ -183,6 +183,10 @@ pub const Log = struct {
         return clippedPrefix(result.written(), cap);
     }
 
+    pub fn recallCap(self: Log) usize {
+        return if (self.recall_budget == 0) 8192 else @min(self.recall_budget, 8192);
+    }
+
     pub fn recall(self: Log, arena: Allocator, args: RecallArgs) ![]const u8 {
         const id = args.output_id orelse return error.InvalidOutputId;
         const raw = self.load(arena, id) catch return "Invalid, expired or unavailable output_id for this session.";
@@ -190,7 +194,7 @@ pub const Log = struct {
         const limit = @min(args.limit orelse 80, 200);
         const query = args.query orelse "";
         if (start == 0 or limit == 0) return "Use positive offset and limit.";
-        const cap = if (self.recall_budget == 0) 8192 else @min(self.recall_budget, 8192);
+        const cap = self.recallCap();
         if (cap < 64) return "..."[0..@min(cap, 3)];
         const context = if (query.len == 0) 0 else @min(args.context orelse 0, 3, (limit - 1) / 2);
         var writer: std.Io.Writer.Allocating = .init(arena);
@@ -221,13 +225,8 @@ pub const Log = struct {
                 const s = recent[next % recent.len];
                 const pos = if (next == n) hit orelse 0 else 0;
                 const width = @min(3072, remaining - @as(usize, if (next < n) 112 else 48));
-                const lo = boundary(s, pos -| (width / 3));
-                const hi = boundary(s, @min(s.len, lo + width));
                 try writer.writer.print("{d}: ", .{next});
-                if (lo != 0) try writer.writer.writeAll("...");
-                try writer.writer.writeAll(s[lo..hi]);
-                if (hi != s.len) try writer.writer.writeAll("...");
-                try writer.writer.writeByte('\n');
+                try writeExcerpt(&writer.writer, s, pos, query.len, width);
                 shown += 1;
             }
         }
@@ -330,6 +329,20 @@ fn clean(arena: Allocator, text: []const u8, secrets: []const []const u8, env: [
     return fixed orelse bytes;
 }
 
+/// Write up to width bytes plus clipping marks and a newline. Keep the
+/// entire match when it fits, including when either cut falls inside UTF-8.
+pub fn writeExcerpt(w: *std.Io.Writer, text: []const u8, pos: usize, match_len: usize, width: usize) !void {
+    var lo = @min(text.len -| width, pos -| ((width -| match_len) / 3));
+    // Round the left edge forward so backing up to a codepoint boundary
+    // cannot push the end of a long match outside the window.
+    while (lo < pos and text[lo] & 0xc0 == 0x80) lo += 1;
+    const hi = boundary(text, @min(text.len, lo + width));
+    if (lo != 0) try w.writeAll("...");
+    try w.writeAll(text[lo..hi]);
+    if (hi != text.len) try w.writeAll("...");
+    try w.writeByte('\n');
+}
+
 fn boundary(text: []const u8, i: usize) usize {
     var end = i;
     while (end > 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
@@ -342,7 +355,7 @@ fn clippedPrefix(text: []const u8, cap: usize) []const u8 {
 
 // Even one minified line can exceed the context window. Keep both ends in
 // that case, without splitting a UTF-8 code point.
-fn preview(arena: Allocator, text: []const u8, tokens: usize, cap: usize) ![]const u8 {
+pub fn preview(arena: Allocator, text: []const u8, tokens: usize, cap: usize) ![]const u8 {
     const short = try obs.truncateTokens(arena, text, tokens);
     if (short.len <= cap and (tokens == 0 or obs.estimateTokens(short) <= tokens +| 32)) return short;
     const limit = @min(cap, text.len, if (tokens == 0) cap else tokens *| 3);
