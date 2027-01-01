@@ -657,6 +657,8 @@ const SseAccumulator = struct {
     id: []const u8 = "",
     usage: Usage = .{},
     got_any_chunk: bool = false,
+    done: bool = false,
+    refused: bool = false,
 
     fn feedLine(self: *SseAccumulator, arena: std.mem.Allocator, raw_line: []const u8, sink: ?StreamSink) !bool {
         const line = std.mem.trimEnd(u8, raw_line, "\r\n");
@@ -666,10 +668,14 @@ const SseAccumulator = struct {
         if (payload.len > 0 and payload[0] == ' ') payload = payload[1..];
         payload = std.mem.trim(u8, payload, " \t");
         if (payload.len == 0) return false;
-        if (std.mem.eql(u8, payload, "[DONE]")) return true;
+        if (std.mem.eql(u8, payload, "[DONE]")) {
+            self.done = true;
+            return true;
+        }
 
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch return false;
-        if (parsed != .object) return false;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch return error.MalformedResponse;
+        if (parsed != .object) return error.MalformedResponse;
+        if (parsed.object.get("error")) |e| if (e != .null) return error.IncompleteStream;
         self.got_any_chunk = true;
 
         if (parsed.object.get("id")) |iv| {
@@ -690,6 +696,7 @@ const SseAccumulator = struct {
         const delta_val = choice.object.get("delta") orelse return false;
         if (delta_val != .object) return false;
         const delta = delta_val.object;
+        if (hasRefusal(delta)) self.refused = true;
 
         if (delta.get("reasoning_content") orelse delta.get("reasoning")) |rv| {
             if (rv == .string and rv.string.len > 0) {
@@ -714,14 +721,14 @@ const SseAccumulator = struct {
     }
 
     fn mergeToolCallDelta(self: *SseAccumulator, arena: std.mem.Allocator, item: std.json.Value) !void {
-        if (item != .object) return;
+        if (item != .object) return error.MalformedResponse;
         const idx: usize = blk: {
             if (item.object.get("index")) |iv| {
                 if (iv == .integer and iv.integer >= 0) break :blk @intCast(iv.integer);
             }
             break :blk if (self.tool_calls.items.len == 0) 0 else self.tool_calls.items.len - 1;
         };
-        if (idx >= 64) return;
+        if (idx >= 64) return error.MalformedResponse;
         while (self.tool_calls.items.len <= idx) {
             try self.tool_calls.append(arena, .{});
         }
@@ -739,7 +746,8 @@ const SseAccumulator = struct {
                     }
                 }
                 if (fv.object.get("arguments")) |av| {
-                    if (av == .string and av.string.len > 0) {
+                    if (av != .string) return error.MalformedResponse;
+                    if (av.string.len > 0) {
                         try tc.arguments.appendSlice(arena, av.string);
                     }
                 }
@@ -748,9 +756,12 @@ const SseAccumulator = struct {
     }
 
     fn finish(self: *SseAccumulator, arena: std.mem.Allocator) !Completion {
+        // Accept older gateways with just [DONE] or just a finish reason, but
+        // never interpret an interrupted stream as a decision to stop.
+        if (!self.done and self.finish_reason.len == 0) return error.IncompleteStream;
         var calls: std.ArrayList(ToolCall) = .empty;
         for (self.tool_calls.items, 0..) |tc, idx| {
-            if (tc.name.items.len == 0) continue;
+            if (tc.name.items.len == 0) return error.MalformedResponse;
             const call_id = if (tc.id.items.len > 0)
                 tc.id.items
             else
@@ -766,7 +777,7 @@ const SseAccumulator = struct {
             .content = self.content.items,
             .reasoning = self.reasoning.items,
             .tool_calls = calls.items,
-            .finish_reason = self.finish_reason,
+            .finish_reason = if (self.refused) "refusal" else self.finish_reason,
             .id = self.id,
             .usage = self.usage,
         };
@@ -848,17 +859,17 @@ pub fn parseNonStreaming(arena: std.mem.Allocator, body: []const u8) !Completion
     if (msg.get("tool_calls")) |tcs| {
         if (tcs == .array) {
             for (tcs.array.items, 0..) |item, idx| {
-                if (item != .object) continue;
-                const fv = item.object.get("function") orelse continue;
-                if (fv != .object) continue;
-                const nv = fv.object.get("name") orelse continue;
-                if (nv != .string or nv.string.len == 0) continue;
+                if (item != .object) return error.MalformedResponse;
+                const fv = item.object.get("function") orelse return error.MalformedResponse;
+                if (fv != .object) return error.MalformedResponse;
+                const nv = fv.object.get("name") orelse return error.MalformedResponse;
+                if (nv != .string or nv.string.len == 0) return error.MalformedResponse;
                 const call_id = if (item.object.get("id")) |idv|
                     (if (idv == .string and idv.string.len > 0) idv.string else try std.fmt.allocPrint(arena, "call_{d}", .{idx}))
                 else
                     try std.fmt.allocPrint(arena, "call_{d}", .{idx});
                 const args = if (fv.object.get("arguments")) |av|
-                    (if (av == .string) av.string else "{}")
+                    (if (av == .string) av.string else return error.MalformedResponse)
                 else
                     "{}";
                 try calls.append(arena, .{
@@ -875,10 +886,15 @@ pub fn parseNonStreaming(arena: std.mem.Allocator, body: []const u8) !Completion
         .content = content,
         .reasoning = reasoning,
         .tool_calls = calls.items,
-        .finish_reason = finish_reason,
+        .finish_reason = if (hasRefusal(msg)) "refusal" else finish_reason,
         .id = id,
         .usage = usage,
     };
+}
+
+fn hasRefusal(obj: std.json.ObjectMap) bool {
+    const v = obj.get("refusal") orelse return false;
+    return v == .string and v.string.len > 0;
 }
 
 fn jsonU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {

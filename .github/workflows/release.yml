@@ -47,7 +47,7 @@ jobs:
           echo "$PWD/zig-x86_64-linux-${version}" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-${version}/zig" version
 
-      - name: Build ReleaseSmall (<1 MiB pure-static)
+      - name: Build ReleaseSmall and check size
         run: |
           set -euo pipefail
           case "$GITHUB_REF_NAME" in
@@ -61,8 +61,12 @@ jobs:
           fi
           sz=$(stat -c%s zig-out/bin/scoot)
           echo "${{ matrix.asset }} size: ${sz} bytes"
-          if [ "${{ matrix.asset }}" != "linux-armv7" ] && [ "$sz" -gt 1048576 ]; then
-            echo "::error::${{ matrix.asset }} binary exceeds 1 MiB budget (${sz} bytes)"
+          limit=1048576
+          case "${{ matrix.asset }}" in
+            linux-amd64|linux-arm64) limit=1000000 ;;
+          esac
+          if [ "${{ matrix.asset }}" != "linux-armv7" ] && [ "$sz" -gt "$limit" ]; then
+            echo "::error::${{ matrix.asset }} binary exceeds ${limit} bytes (${sz} bytes)"
             exit 1
           fi
 

@@ -159,12 +159,14 @@ pub const ModelProfile = struct {
 };
 
 pub const Agent = struct {
+    budget_feedback: bool = true,
     max_turns: u32 = 32,
     compactor: []const u8 = "extractive",
     context_budget_bytes: usize = default_context_budget_bytes,
 };
 
 pub const Tools = struct {
+    cache_outputs: bool = true,
     timeout_ms: u64 = 30_000,
     policy: []const u8 = "confirm",
     confine_writes: bool = false,
@@ -181,6 +183,8 @@ pub const Skills = struct {
 pub const McpServer = mcp_tool.Server;
 
 pub const Mcp = struct {
+    /// Larger catalogs expose search/describe/call instead of every schema.
+    inline_limit: usize = 8,
     servers: []const McpServer = &.{},
 };
 

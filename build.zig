@@ -36,8 +36,12 @@ pub fn build(b: *std.Build) void {
         }),
     });
     // For Linux musl targets, link statically by default to guarantee a pure static binary.
-    if (target.result.os.tag == .linux and target.result.abi.isMusl()) {
-        exe.linkage = .static;
+    const linux_musl = target.result.os.tag == .linux and target.result.abi.isMusl();
+    if (linux_musl) exe.linkage = .static;
+    // Unwind tables alone cost ~70 KiB on x86_64 Linux. Omit them only in
+    // size-optimized CLI releases. Use -Dstrip=false for stack unwinding.
+    if (optimize == .small and strip and (linux_musl or target.result.os.tag == .macos)) {
+        exe.root_module.unwind_tables = .none;
     }
     if (target.result.abi.isAndroid()) {
         // Android's loader requires PIE. The dedicated script supplies the NDK

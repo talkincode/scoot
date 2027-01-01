@@ -8,7 +8,7 @@ No Node, no Python, no runtime dependencies — copy a single static binary to y
 
 ## Highlights
 
-- **<1 MB Pure-Static Binary**: stripped `ReleaseSmall` compiles to ~880 KB on macOS arm64, ~925 KB pure-static on Linux `x86_64-linux-musl`, and ~833 KB pure-static on Linux `aarch64-linux-musl`.
+- **Static Linux CLI**. CI checks that stripped `ReleaseSmall` binaries for `x86_64-linux-musl` and `aarch64-linux-musl` each fit in 1,000,000 bytes. These builds and stripped macOS releases omit unwind tables. Use `-Dstrip=false` for debugging.
 - **Built-in Raw-Mode TUI** (`scoot` / `scoot tui`): zero-dependency POSIX `termios` full-screen interface with live SSE streaming (including `reasoning_content`), live header token/speed counters, scrollable CJK-aware viewport, inline `[y]/[a]/[n]` tool confirmation, and `/help`, `/clear`, `/model`, `/mode`, `/mcp`, `/vault`, `/usage`, `/skills`, `/sessions`, `/resume`, `/exit`.
 - **Ergonomic Unix CLI**:
   - Direct prompt: `scoot "summarize this repo"`
@@ -16,7 +16,7 @@ No Node, no Python, no runtime dependencies — copy a single static binary to y
   - Session resume: `scoot -c "continue from there"` or `scoot --resume <id>`
   - Auto-approve mode: `scoot -y "run zig build test and fix failures"`
 - **Native OpenAI Chat Completions + Tool Calling + SSE Streaming** (`/v1/chat/completions`), supporting multi-tool turns and reasoning models.
-- **Persistent MCP Client**: connects once per session (reuses stdio processes and Streamable HTTP `Mcp-Session-Id`), discovers tools via `tools/list`, and exposes them natively as `mcp__<server>__<tool>` with full JSON schemas. Inspect live servers with `scoot mcp`.
+- **Persistent MCP client**. Scoot connects once, runs `tools/list` and reuses the stdio process or HTTP session. Up to eight allowed tools are exposed directly. Larger catalogs use `mcp_search`, `mcp_describe` and `mcp_call` with the same allowlist and approval policy. `mcp_describe` can load one native definition for the next request. Additional or large schemas are returned as bounded previews for use with `mcp_call`. Set `inline_limit` in `[mcp]` to change the threshold. Inspect connections with `scoot mcp`.
 - **Encrypted Secret Vault**: stores API keys and tokens in `~/.scoot/vault.enc` (`XChaCha20-Poly1305` AEAD; machine-local `0600` keyfile by default, or PBKDF2-HMAC-SHA256 when `SCOOT_VAULT_PASSPHRASE` is set). Create secrets via hidden TTY input (`scoot vault set <name>`), stdin pipe, or TUI masked editor (`/vault set <name>`), and reference them by name (`vault:<name>` / `value_vault`) in `config.toml`, MCP servers, and `http_request` headers/URLs/body.
 - **Pragmatic Built-in Tools**: `bash`, `file_read` (1-based line numbers), `file_write` (auto `mkdir -p`), `file_edit`, `grep` (recursive directory & file search), `glob`, `outline`, `http_request`, `skill` (`~/.agents/skills` & `.agents/skills` enabled by default), and `recall`.
 
@@ -46,6 +46,14 @@ git diff | ./zig-out/bin/scoot "review these changes"
 Use `make android-arm64` with Zig 0.17.0 and Android NDK 28.2.13676358 for a bionic PIE executable at `zig-out/android-arm64/bin/scoot`. The Linux musl size and static-linking targets are separate. See [Android builds and the one-shot CLI contract](docs/android.md).
 
 For one-shot prompts, exit status `3` with `SessionSaveFailed` on stderr means the generated answer was printed but the session could not be saved. Preserve the answer and check the previous transcript before continuing. In automation, resume an explicit ID and serialize writes to each session.
+
+## Long tasks and interrupted answers
+
+Scoot continues text cut off by the model's output limit and retries blank replies. A reply gets at most two additional requests within `max_turns`. Continuations have no tools. A truncated tool batch fails before execution. On failure, check any effects of earlier completed batches before retrying.
+
+Clipped tool output can include a `[recall output_id=…]` marker. The model can use `recall` with that ID plus a query or a 1-based line offset and limit, including after resume. Scoot masks known secrets and stores up to eight plaintext outputs of up to 2 MiB each under `state/sessions/<id>.outputs/`. Entries expire after seven days and are removed on the next cache write for that session. Set `cache_outputs = false` under `[tools]` to disable this cache. This leaves existing files and normal session history in place.
+
+After tools run, the next model request includes the turn count, elapsed time and estimated context use. Set `budget_feedback = false` in `[agent]` to hide this automatic note. The model can still call `context_status`, pin up to four message groups with `context_pin` (4,096 bytes total, sequence 0 clears pins), or summarize older turns with `context_compact` (up to 2,048 bytes). Compaction preserves the original archive for `recall`. A context limit too small for required messages raises `ContextBudgetExceeded`.
 
 ## Multi-Model Profiles
 
@@ -119,6 +127,10 @@ env = [{ name = "GITHUB_PERSONAL_ACCESS_TOKEN", value_vault = "github_token" }]
 ```sh
 # Zig unit tests
 zig build test
+
+# Offline agent and MCP regression tests
+zig build -Doptimize=ReleaseSmall
+python3 eval/agent_smoke.py
 
 # Full hermetic E2E evaluation (size gate + live LLM + MCP + Vault + PTY TUI)
 make eval

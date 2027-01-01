@@ -5,6 +5,11 @@ Hermetic end-to-end evaluation suite for Scoot. Every run creates isolated tempo
 ## Usage
 
 ```sh
+# Offline regressions using a temporary home and a scripted loopback backend
+zig build -Doptimize=ReleaseSmall
+python3 eval/session_smoke.py
+python3 eval/agent_smoke.py
+
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
 # or
@@ -23,9 +28,11 @@ SCOOT_BASE_URL=http://127.0.0.1:8900/v1 SCOOT_MODEL=Qwen4-35B-A3B-4bit python3 e
 python3 eval/run.py --json
 ```
 
+The offline agent suite exercises JSON and SSE recovery, rejected partial tool batches, output recall, redaction, cache opt-out, budget feedback, compaction and pin replay. It also runs a local stdio MCP fixture through discovery, repeat calls and readonly enforcement. Pass a binary path as the first argument to test a separate build. Run `zig build test` for the MCP approval hook and denial checks.
+
 ## Cases
 
-1. `build_and_size` — `ReleaseSmall` native + pure-static `x86_64-linux-musl` & `aarch64-linux-musl` all <= 1 MiB.
+1. `build_and_size` — `ReleaseSmall` native <= 1 MiB and pure-static `x86_64-linux-musl` and `aarch64-linux-musl` each <= 1,000,000 bytes.
 2. `backend_health` — `/v1/models` reachable and serves the configured model.
 3. `unix_pipe` — stdin piping without `-e`.
 4. `session_resume` — multi-turn recall via `-c`.

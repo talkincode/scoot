@@ -804,8 +804,13 @@ const UiState = struct {
                 try self.addBlock(.err, "Resume", msg);
                 return;
             };
+            const id = try gpa.dupe(u8, loaded.id);
             self.ctx.sess.clear(gpa);
-            self.ctx.sess.id = try gpa.dupe(u8, loaded.id);
+            gpa.free(self.ctx.sess.id);
+            self.ctx.sess.id = id;
+            if (self.ctx.ag.audit) |logger| logger.setContext(id, null);
+            self.ctx.ag.usage = .{};
+            self.ctx.ag.last_turn_prompt_tokens = 0;
             for (loaded.messages) |m| try self.ctx.sess.appendMessage(gpa, m);
             self.clearBlocks();
             try self.seedFromSession();

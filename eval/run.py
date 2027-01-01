@@ -32,7 +32,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = Path(__file__).resolve().parent
 MCP_FIXTURE = EVAL_DIR / "mcp_fixture.py"
-MAX_BINARY_BYTES = 1024 * 1024  # 1 MiB hard cap
+MAX_BINARY_BYTES = 1024 * 1024  # Native build
+MAX_STATIC_BYTES = 1_000_000  # Linux musl releases
 
 
 @dataclasses.dataclass
@@ -125,7 +126,7 @@ def case_build_and_size(ctx: EvalContext) -> str:
     native_size = ctx.bin_path.stat().st_size
     ctx.sizes["native"] = native_size
     assert native_size <= MAX_BINARY_BYTES, f"native binary too large: {native_size} > {MAX_BINARY_BYTES}"
-    parts = [f"native={native_size // 1024}KB"]
+    parts = [f"native={native_size // 1024}KiB"]
 
     if ctx.check_static:
         for target in ("x86_64-linux-musl", "aarch64-linux-musl"):
@@ -141,10 +142,10 @@ def case_build_and_size(ctx: EvalContext) -> str:
                 bin_f = tmp_out / "bin" / "scoot"
                 sz = bin_f.stat().st_size
                 ctx.sizes[target] = sz
-                assert sz <= MAX_BINARY_BYTES, f"{target} binary too large: {sz} > {MAX_BINARY_BYTES}"
+                assert sz <= MAX_STATIC_BYTES, f"{target} binary too large: {sz} > {MAX_STATIC_BYTES}"
                 finfo = subprocess.run(["file", str(bin_f)], capture_output=True, text=True, check=True).stdout
                 assert "statically linked" in finfo, f"{target} is not statically linked: {finfo.strip()}"
-                parts.append(f"{target}={sz // 1024}KB(static)")
+                parts.append(f"{target}={sz // 1024}KiB(static)")
             finally:
                 shutil.rmtree(tmp_out, ignore_errors=True)
     return ", ".join(parts)
@@ -558,8 +559,8 @@ def write_reports(ctx: EvalContext, results: list[CaseResult], total_s: float) -
         f"- **Score**: **{passed}/{len(results)}** ({total_s:.1f}s)",
     ]
     if ctx.sizes:
-        sz_str = ", ".join(f"`{k}`: {v:,} B ({v // 1024} KB)" for k, v in ctx.sizes.items())
-        lines.append(f"- **Binary Sizes** (cap 1,048,576 B): {sz_str}")
+        sz_str = ", ".join(f"`{k}`: {v:,} B ({v // 1024} KiB)" for k, v in ctx.sizes.items())
+        lines.append(f"- **Binary Sizes** (native ≤ {MAX_BINARY_BYTES:,} B, static ≤ {MAX_STATIC_BYTES:,} B): {sz_str}")
     lines += [
         "",
         "| Case | Status | Time | Detail |",

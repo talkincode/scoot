@@ -76,6 +76,8 @@ api_key_env = "OPENAI_API_KEY"
 max_turns = 32
 compactor = "extractive"
 context_budget_bytes = 200000
+# Attach turn, context, token usage and elapsed time to the next tool round.
+budget_feedback = true
 
 [tools]
 timeout_ms = 30000
@@ -86,6 +88,9 @@ timeout_ms = 30000
 policy = "confirm"
 confine_writes = false
 block_internal_http = false
+# Allow recall of clipped tool output from a private, per-session plaintext cache.
+# Up to 8 entries of 2 MiB each. Entries expire after 7 days.
+cache_outputs = true
 
 [skills]
 enabled = true
@@ -94,8 +99,10 @@ include_agents_skills = true
 extra_paths = []
 
 [mcp]
-# Persistent MCP servers. On startup Scoot connects once, runs tools/list,
-# and exposes every discovered tool natively as `mcp__<server>__<tool>`.
+# Connect once and run tools/list. Above this total number of allowed tools,
+# send mcp_search, mcp_describe and mcp_call in place of the full schemas.
+# Set 0 for on-demand schemas with any nonempty catalog.
+inline_limit = 8
 # `allowed_tools` is optional (omit to allow all tools on that server).
 #
 # [[mcp.servers]]

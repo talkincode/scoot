@@ -69,6 +69,7 @@ step "zig build -Doptimize=ReleaseSmall"
 
 step "Offline one-shot session smoke"
 python3 eval/session_smoke.py
+python3 eval/agent_smoke.py
 
 # 6. CLI smoke — matches CI `zig build run -- --version`.
 step "CLI smoke (--version)"
@@ -79,6 +80,14 @@ if [ "${LOCAL_CI_CROSS:-0}" = "1" ]; then
   for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos; do
     step "cross-compile ReleaseSmall ($target)"
     "$ZIG" build -Doptimize=ReleaseSmall -Dtarget="$target"
+    if [[ "$target" == *-linux-musl ]]; then
+      file zig-out/bin/scoot | grep -q "statically linked"
+      size=$(wc -c < zig-out/bin/scoot)
+      if [ "$size" -gt 1000000 ]; then
+        echo "$target exceeds 1 MB ($size bytes)" >&2
+        exit 1
+      fi
+    fi
   done
 fi
 

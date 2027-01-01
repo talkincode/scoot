@@ -14,13 +14,11 @@ const std = @import("std");
 const proc = @import("proc.zig");
 const jsonio = @import("../jsonio.zig");
 const llm = @import("../llm.zig");
-const obs = @import("../obs.zig");
 const vault_mod = @import("../vault.zig");
 
 pub const protocol_version = "2025-06-18";
 pub const default_timeout_ms: u64 = 30_000;
 const max_response_bytes: usize = 2 * 1024 * 1024;
-const max_tool_output_tokens: usize = 4000;
 
 pub const TransportKind = enum {
     stdio,
@@ -223,6 +221,33 @@ pub const Manager = struct {
         return null;
     }
 
+    /// Only list cached, allowed tools. No server receives a search string.
+    pub fn search(self: *const Manager, arena: std.mem.Allocator, query: []const u8, offset: usize) ![]const u8 {
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        var hits: usize = 0;
+        candidates: for (self.tools.items) |t| {
+            // A model often searches for "server tool", while names use "__".
+            var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
+            while (words.next()) |word| {
+                if (std.ascii.findIgnoreCase(t.qualified_name, word) == null and
+                    std.ascii.findIgnoreCase(t.description, word) == null) continue :candidates;
+            }
+            if (hits < offset) {
+                hits += 1;
+                continue;
+            }
+            if (hits - offset == 16) {
+                try aw.writer.print("More: offset={d}", .{hits});
+                break;
+            }
+            var end = @min(t.description.len, 120);
+            while (end > 0 and end < t.description.len and t.description[end] & 0xc0 == 0x80) end -= 1;
+            try aw.writer.print("{s} {s}\n", .{ t.qualified_name, t.description[0..end] });
+            hits += 1;
+        }
+        return if (aw.written().len == 0) "No matching tools." else aw.written();
+    }
+
     pub fn statuses(self: *const Manager, arena: std.mem.Allocator) ![]ServerStatus {
         var list: std.ArrayList(ServerStatus) = .empty;
         for (self.conns.items) |c| {
@@ -252,10 +277,6 @@ pub const Manager = struct {
         qualified_name: []const u8,
         raw_args_json: []const u8,
     ) ![]const u8 {
-        const dt = self.findToolByQualifiedName(qualified_name) orelse return error.McpToolNotFound;
-        const conn = &self.conns.items[dt.server_index];
-        if (!conn.connected) return error.McpNotConnected;
-
         const args_val: ?std.json.Value = blk: {
             const trimmed = std.mem.trim(u8, raw_args_json, " \t\r\n");
             if (trimmed.len == 0) break :blk null;
@@ -264,6 +285,15 @@ pub const Manager = struct {
             if (parsed != .object) return error.McpArgsMustBeObject;
             break :blk parsed;
         };
+
+        return self.callValue(arena, qualified_name, args_val);
+    }
+
+    pub fn callValue(self: *Manager, arena: std.mem.Allocator, qualified_name: []const u8, args_val: ?std.json.Value) ![]const u8 {
+        if (args_val) |v| if (v != .object) return error.McpArgsMustBeObject;
+        const dt = self.findToolByQualifiedName(qualified_name) orelse return error.McpToolNotFound;
+        const conn = &self.conns.items[dt.server_index];
+        if (!conn.connected) return error.McpNotConnected;
 
         const req_id = conn.next_id;
         conn.next_id += 1;
@@ -569,7 +599,8 @@ fn formatCallResponse(arena: std.mem.Allocator, server_name: []const u8, tool_na
             try w.print("{f}", .{std.json.fmt(result, .{})});
         }
     }
-    return obs.truncateTokens(arena, out.written(), max_tool_output_tokens);
+    // The agent redacts and stores oversized results before clipping the preview.
+    return out.written();
 }
 
 fn serializeSchema(arena: std.mem.Allocator, maybe_schema: ?std.json.Value) ![]const u8 {

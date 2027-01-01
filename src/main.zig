@@ -576,6 +576,9 @@ fn buildAgent(
 ) !scoot.agent.Agent {
     var ag = scoot.agent.Agent.initClient(&prep.client);
     ag.max_turns = cfg.agent.max_turns;
+    ag.sessions_dir = if (cfg.tools.cache_outputs) cfg.dirs.sessions_dir else null;
+    ag.budget_feedback = cfg.agent.budget_feedback;
+    ag.mcp_inline_limit = cfg.mcp.inline_limit;
     ag.tool_timeout_ms = cfg.tools.timeout_ms;
     ag.policy_mode = policy_mode;
     ag.ca_file = cfg.backend.ca_file;
