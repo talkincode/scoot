@@ -64,11 +64,11 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 
 模型因输出上限截断正文时，Scoot 会自动续写。空回复会触发重试。每条回复最多追加两次请求，均计入 `max_turns`。续写期间禁用工具。包含工具调用的截断批次会在执行前报错。如果前面已有完成的批次，手动重试前请先核对它们的执行结果。
 
-模型明确返回 `context_length_exceeded` 时，Scoot 会压缩当前上下文。只有请求体确实变小才重发一次，完整历史仍可回查。当前用户消息、固定内容和最近一批工具回执优先保留。较早的超长首条提问在必要时缩为 1 KiB 以内的预览。
+当网关的错误代码或类型为 `context_length_exceeded`、`context_window_exceeded` 或 `model_context_window_exceeded` 时，Scoot 会压缩上下文。只有请求体确实变小才重发一次。本地预算不足或网关窗口溢出时，已完成任务中未固定的首问可缩为至多 1 KiB 的预览。存档保留原文，当前目标、补充说明、固定内容和最新一批工具回执优先保留。
 
 暂时性 HTTP 429、500、502、503、504 最多重试两次，分别等待 200 和 400 毫秒。整数秒 `Retry-After` 会延长等待，超过 5 秒、格式不支持或剩余时间不足时直接返回错误。压缩、等待和重发共享本次请求的 `backend.timeout_ms`。认证失败、额度不足、单纯的 HTTP 413 或流式响应中断不会触发重试。只重发当前模型请求，不重新运行工具。
 
-Scoot 忽略 SSE 的 `data: null` 保活事件，优先按调用 ID 合并工具调用片段，只在归属唯一时按 `index` 匹配。如果片段归属有歧义，整批调用都会在执行前被拒绝。
+Scoot 接受 `data: null`、`choices: null` 和 `choices: [null]` 等空心跳，仍会读取尾帧的用量信息。工具片段优先按调用 ID 合并，只有归属唯一时才按 `index` 匹配。错误帧、多候选、JSON 或流式响应中的拒绝都会阻止整批调用。即使结构化拒绝晚于工具片段到达也一样。
 
 SSE 支持多行 `data:`，每个事件的正文上限为 8 MiB。仅当网关在首轮明确以 HTTP 400 或 422 拒绝 `stream_options`，且尚无输出或工具执行时，Scoot 才会去掉该参数，在原时限内重试一次。本次任务后续请求沿用兼容模式。启用 `max_total_tokens` 时改用非流式 JSON，用量不足以核算总数时仍会停止。
 
@@ -80,7 +80,7 @@ SSE 支持多行 `data:`，每个事件的正文上限为 8 MiB。仅当网关�
 
 工具输出过长时，预览中可能会出现 `[recall output_id=…]`。模型可用 `recall` 携带该 ID 搜索关键词，或按起始行号（从 1 开始）和行数回查，恢复同一会话后仍可用。缓存会遮盖已知密钥，以明文保存在 `state/sessions/<id>.outputs/`，每个会话最多 8 条，每条上限 2 MiB。条目 7 天后失效，该会话下次写入缓存时清理。在 `[tools]` 下设置 `cache_outputs = false` 可关闭缓存，已有文件和常规会话记录会保留。
 
-工具执行后，下一次模型请求会附带轮次、耗时和上下文占用估算。在 `[agent]` 下设置 `budget_feedback = false` 可关闭自动提示。模型仍可通过 `context_status` 查询状态，使用 `context_pin` 固定最多 4 组消息（合计 4,096 字节，序号 0 清空），或用 `context_compact` 提交至多 2,048 字节的摘要。压缩后仍可用 `recall` 查看原始会话记录。必须保留的消息超出预算时会返回 `ContextBudgetExceeded`。
+工具执行后，Scoot 在最近一条工具回执上附加预算提示，后面有补充指令时也会显示。单次任务内最多保留 16 条提示，以便复用请求前缀。预算紧张或重建上下文时会清理历史提示。自动提示不会改写用户文字或进入会话存档。在 `[agent]` 下设置 `budget_feedback = false` 可关闭自动提示。模型仍可通过 `context_status` 查询状态，使用 `context_pin` 固定最多 4 组消息（合计 4,096 字节，序号 0 清空），或用 `context_compact` 提交至多 2,048 字节的摘要。压缩后仍可用 `recall` 查看原始会话记录。必须保留的消息超出预算时会返回 `ContextBudgetExceeded`。
 
 搜索会话时，`recall` 按 `query` 在命中位置附近摘录原文。`offset` 从 1 开始，表示原始消息序号，`limit` 默认返回 8 条命中，最多 20 条。若末尾出现 `... offset=N`，下次从 `N` 继续。也可指定 `seq` 和可选的 `query`，用 `context` 查看前后各最多 3 条消息。摘录最多 8,192 字节，设置历史预算时还受预算的三分之一及当前工具可用空间限制。指定 `output_id` 时仍按行分页。
 
@@ -103,6 +103,10 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 
 在 `[skills]` 下设置 `trusted_project_dirs = ["/absolute/physical/project"]`，仅在物理路径完全匹配时自动发现项目技能。设为 `[]` 可关闭项目自动发现，省略时沿用 `include_project_skills` 的行为。用户级技能和显式配置的额外路径不受影响。
 
+每次任务都会在当前工作目录重新发现技能，包括续聊和分叉后的任务。发给模型的清单与可调用的技能来自同一次发现。旧会话里由 Scoot 生成的清单保留在原始存档，后续请求使用当前清单。
+
+在 `SKILL.md` 的文件头中设置 `disable-model-invocation: true`，即可将技能从自动清单和模型可用的 `skill` 工具中隐藏。用 `scoot skills` 或 TUI 的 `/skills` 查看手动技能，输入 `/skill NAME [任务]` 只对本次请求启用指定技能。该设置不限制普通文件读取，也不会删除以往的工具结果。
+
 ### 项目说明
 
 在 `[skills]` 下设置 `project_instructions_dirs = ["/项目的绝对物理路径"]`，才会把该目录的 `AGENTS.md` 发给模型。默认列表为空，和项目技能的信任设置相互独立。当前工作目录的物理路径必须完全匹配，子目录不会继承。启用前请先检查文件内容。
@@ -119,17 +123,34 @@ Scoot 在执行工具前将调用元数据同步写入 `state/sessions/<id>.pend
 
 ### 可选进度事件
 
-本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收进度。同时省略 `events` 和 `steer` 时每次请求只返回一行。进度事件只含元数据，不带提示、模型文本、工具参数或输出。
+本地客户端调用 `scoot serve` 时，发送 `{"method":"run","params":{"goal":"检查项目","events":true}}`，即可在最终响应之前逐行接收进度。保持默认设置时每次请求只返回一行。进度事件只含元数据，不带提示、模型文本、工具参数或输出。
 
 - `retry` 给出重试原因 `reason` 和计划等待的毫秒数 `wait_ms`。另有 `compacted` 和 `tool_result` 事件。
 - `usage` 中的 `prompt`、`completion`、`cached` 属于当前轮，`total` 为累计已知用量。仅当 `cached_known` 为真时才使用缓存数。优先采用 `prompt_tokens_details.cached_tokens`（包括零），缺少该字段时识别 `prompt_cache_hit_tokens`。缺失、无效或大于输入的缓存数均视为未知。
 - `terminal` 在任务结束时报告 `status`（`success` 或 `error`）、`total`、`usage_complete` 和整个任务的 `cached_known`。只有 `usage_complete` 为真时，累计数才代表完整用量。最终回复或错误仍在下一行。
+
+在 `params` 中启用 `"session":true`，首个模型请求发出前就能收到 `{"event":"session","session_id":"…"}`。启用 `session`、`events`、`steer`、`questions` 或 `progress` 后，如果已分配 ID，失败响应将包含 `session_id` 和 `recovery_required`。值为 `true` 时请先用 `scoot recover show <id>` 核对实际影响。`null` 代表无法确认日志状态。未完成的任务不会出现在 `session.list` 中。
+
+### 终端输入与取消
+
+在支持括号粘贴（bracketed paste）的终端里，整段内容先进入编辑器，按回车后才提交。CR、CRLF 和 LF 都作为换行处理。粘贴内容超过 1 MiB 或 UTF-8 无效时，用 Ctrl-U 清空草稿。工具审批需要单独按键。终端没有提供粘贴标记时，裸回车仍会触发提交。
+
+运行中按 Ctrl-C 可中止模型请求、重试等待、HTTP 或 MCP 等待，停止正在执行的 Shell 进程组，并阻止后续工具。TUI 会保持打开。取消无法撤销已发生的写入，也无法保证远端操作已停止。`/clear` 可以新开会话，原待恢复记录会保留。命令失败时，终端会显示退出状态、脱敏后的末尾至多三行，以及超时或截断标记。
 
 ### 运行中补充指令
 
 在 TUI 输入 `/steer` 切换此功能。开启后，每批工具全部执行完毕、即将开始下一轮模型请求时，输入补充指令或按回车继续。Ctrl-C 取消任务并保留待恢复的工具记录。等待时间计入任务时限。审批仍单独进行，重试和续写不会重复询问。补充内容作为用户消息保存，最多 4,096 个 UTF-8 字节。
 
 使用 `scoot serve` 时发送 `{"method":"run","params":{"goal":"检查项目","steer":true}}`。每次收到形如 `{"event":"steer","turn":1}` 的事件后，回复一行以换行符结尾的 JSON。用 `{"method":"steer","params":{"text":"也检查测试"}}` 补充指令，或用 `{"method":"continue"}` 继续、`{"method":"cancel"}` 取消。该功能与进度事件独立。Zig 宿主可以向 `runWithSteering` 传入 `Steering` 回调。
+
+### 可选提问与进度
+
+在 TUI 输入 `/questions`，或向 `serve` 发送 `{"method":"run","params":{"goal":"规划迁移","questions":true}}`，才会向模型提供 `request_user_input`。每批只允许单独提一个问题。提问后不会再停下来要求补充指令。
+
+- 收到 `{"event":"question","id":"q-…","question":"使用哪个区域？"}` 后，原样带回 ID，提交 `{"method":"answer","params":{"id":"q-…","text":"华南"}}` 或 `{"method":"skip","params":{"id":"q-…"}}`。每条 JSON 以换行结束。
+- TUI 中按 Esc 或空回车跳过。Ctrl-C 或宿主消息 `{"method":"cancel"}` 取消任务。输入关闭、ID 错配、超时都会终止任务。回答不会授予工具权限。问题和答案各限 4,096 个 UTF-8 字节，内容会进入对话，请勿输入密钥。
+- 用 `/progress` 或 `"progress":true` 启用进度提示。连续五批工具或 60 秒没有可见回复时，Scoot 在工具批次结束后报告 `turn`、`elapsed_ms` 和 `tool_results`，每次任务最多三次，不额外调用模型。模型回复、提问或等待补充指令都会重置静默计数。
+- Zig 宿主可在 `runDetailedWithOptions` 中传入 `RunInfo`、`Questions`、`ProgressSink`。成功和失败时的会话 ID 都由结果分配器持有，成功时 `RunInfo.session_id` 与返回值共用同一份内存。
 
 ### 查看 Git 工作区的任务改动
 
@@ -143,7 +164,7 @@ python3 scripts/scoot_review.py replay /tmp/scoot-review-01
 
 回放会列出任务前已有的改动、本次变更路径和退出状态。需要进度元数据时，用 `record --serve-events DIR -- scoot serve` 启动并请求 `events`。回放不会执行工具，也不能撤销操作。
 
-差异按文件原始内容比较，会包含同期其他写入和未被忽略的未跟踪文件。子模块跳过，二进制文件只标示变化。临时副本需要额外磁盘空间。差异可能包含敏感文本，请妥善保管记录和导出文件。
+差异按文件原始内容比较，会包含同期其他写入和未被忽略的未跟踪文件。子模块跳过，二进制文件只标示变化。默认单文件上限 10 MiB，两次快照合计上限 100 MiB，预留磁盘空间 64 MiB。在目录参数前使用 `--max-file-bytes`、`--max-total-bytes` 和 `--min-free-bytes` 可按字节调整。任一侧未覆盖的路径都会从两侧差异中排除。回放时检查 `omitted` 记录和 `finish.complete`。覆盖不完整时仍保留任务原始退出码。差异可能包含敏感文本，请妥善保管记录和导出文件。
 
 ## 多模型配置与切换
 
@@ -226,6 +247,10 @@ python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
 python3 eval/p3_smoke.py
 python3 eval/p4_smoke.py
+python3 eval/p9_gateway_smoke.py
+python3 eval/p9_context_smoke.py
+python3 eval/p9_tui_smoke.py
+python3 eval/p11_interaction_smoke.py
 
 # 全量隔离端到端评估（含 <1 MB 纯静态体积门禁 + 实时 LLM + MCP + Vault + TUI）
 make eval

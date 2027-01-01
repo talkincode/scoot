@@ -221,8 +221,13 @@ pub const Session = struct {
             .tool_call_id = owned_call_id,
             .tool_calls = owned_calls,
         };
-        try self.messages.append(gpa, m);
-        errdefer _ = self.messages.pop();
+        // Legacy generated skill lists remain in the immutable archive for
+        // stable sequence numbers, but never in the active model view.
+        const show = !compressor.oldManifest(m);
+        if (show) try self.messages.append(gpa, m);
+        errdefer if (show) {
+            _ = self.messages.pop();
+        };
         try self.archive.append(gpa, m);
         errdefer _ = self.archive.pop();
         try compressor.afterAppend(gpa, self);

@@ -72,6 +72,10 @@ jobs:
           python3 eval/p8_steer_smoke.py
           python3 eval/p8_tui_smoke.py
           python3 eval/p8_review_test.py
+          python3 eval/p9_gateway_smoke.py
+          python3 eval/p9_context_smoke.py
+          python3 eval/p9_tui_smoke.py
+          python3 eval/p11_interaction_smoke.py
           zig build run -- --version
 
       - name: Android ARM64 PIE and bionic signal ABI

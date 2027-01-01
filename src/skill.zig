@@ -38,7 +38,8 @@ pub const Skill = struct {
     /// Skill name from front-matter `name`.
     name: []const u8,
     /// One-line description from front-matter `description`.
-    description: []const u8,
+    description: []const u8 = "",
+    manual: bool = false,
     /// Skill directory path; SKILL.md under it contains full instructions.
     dir: []const u8,
     /// Optional review declaration: capability types provided by the skill.
@@ -53,6 +54,7 @@ pub const Skill = struct {
 pub const Meta = struct {
     name: []const u8,
     description: []const u8,
+    manual: bool = false,
     capabilities: []const u8 = "",
     allowed_tools: []const u8 = "",
     scope: []const u8 = "",
@@ -82,6 +84,7 @@ pub fn parseFrontMatter(src: []const u8) ?Meta {
     var compatibility_key: []const u8 = "";
     var compatibility: []const u8 = "";
     var closed = false;
+    var manual = false;
 
     var lines = std.mem.splitScalar(u8, after_open, '\n');
     while (lines.next()) |raw| {
@@ -97,6 +100,9 @@ pub fn parseFrontMatter(src: []const u8) ?Meta {
             name = val;
         } else if (std.ascii.eqlIgnoreCase(key, "description")) {
             description = val;
+        } else if (std.ascii.eqlIgnoreCase(key, "disable-model-invocation")) {
+            const flag = stripQuotes(val[0 .. std.mem.indexOfAny(u8, val, " \t") orelse val.len]);
+            manual = manual or std.ascii.eqlIgnoreCase(flag, "true") or std.ascii.eqlIgnoreCase(flag, "yes") or std.mem.eql(u8, flag, "1");
         } else if (std.ascii.eqlIgnoreCase(key, "capabilities")) {
             capabilities = val;
         } else if (std.ascii.eqlIgnoreCase(key, "allowed_tools")) {
@@ -120,6 +126,7 @@ pub fn parseFrontMatter(src: []const u8) ?Meta {
         .capabilities = capabilities,
         .allowed_tools = allowed_tools,
         .scope = scope,
+        .manual = manual,
         .compatibility_key = compatibility_key,
         .compatibility = compatibility,
     };
@@ -257,6 +264,34 @@ fn stripQuotes(s: []const u8) []const u8 {
     return s;
 }
 
+// Older transcripts persisted this system message. Match the full generated
+// header so unrelated system instructions survive reload and compaction.
+pub const manifest_header =
+    \\## Available Skills
+    \\When a task matches one of these skills, call the `skill` tool with `{"name":"<skill name>"}` to read its SKILL.md instructions first.
+    \\
+;
+
+pub const View = struct { skills: []const Skill, manifest: []const u8 };
+
+/// Build the prompt and the callable set together. Manual activation lasts
+/// only for the user request that selected it, never for a resumed session.
+pub fn forModel(arena: std.mem.Allocator, all: []const Skill, manual: ?[]const u8) !View {
+    var visible: std.ArrayList(Skill) = .empty;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var found = manual == null;
+    for (all) |s| {
+        if (manual != null and std.mem.eql(u8, s.name, manual.?)) {
+            found = true;
+        } else if (s.manual) continue;
+        if (visible.items.len == 0) try text.writer.writeAll(manifest_header);
+        try visible.append(arena, s);
+        try text.writer.print("- {s}: {s}\n", .{ s.name, s.description });
+    }
+    if (!found) return error.SkillNotFound;
+    return .{ .skills = visible.items, .manifest = text.written() };
+}
+
 /// Skill registry aggregating skills discovered from multiple search paths.
 /// Metadata copies are owned by `gpa`; duplicate names keep the first discovery.
 pub const Registry = struct {
@@ -307,6 +342,7 @@ pub const Registry = struct {
             try self.skills.append(gpa, .{
                 .name = name,
                 .description = desc,
+                .manual = meta.manual,
                 .dir = skill_dir,
                 .capabilities = capabilities,
                 .allowed_tools = allowed_tools,
@@ -332,22 +368,8 @@ pub const Registry = struct {
         return self.skills.items.len;
     }
 
-    /// Renders discovered skills as a manifest for system context. Only
-    /// name+description+path are included, not bodies. Returns "" when there are
-    /// no skills. The manifest carries activation instructions itself.
     pub fn manifest(self: *const Registry, arena: std.mem.Allocator) ![]const u8 {
-        if (self.skills.items.len == 0) return "";
-        var aw = std.Io.Writer.Allocating.init(arena);
-        const w = &aw.writer;
-        try w.writeAll(
-            \\## Available Skills
-            \\When a task matches one of these skills, call the `skill` tool with `{"name":"<skill name>"}` to read its SKILL.md instructions first.
-            \\
-        );
-        for (self.skills.items) |s| {
-            try w.print("- {s}: {s}\n", .{ s.name, s.description });
-        }
-        return aw.written();
+        return (try forModel(arena, self.skills.items, null)).manifest;
     }
 
     /// Frees all metadata copies and the list using the same `gpa` as discovery.

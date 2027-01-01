@@ -96,7 +96,9 @@ class BudgetTests(agent_smoke.LoopbackTest):
         self.assertEqual((done["event"], done["status"], done["total"]), ("terminal", "success", 371))
         self.assertTrue(failed["usage_complete"] and done["usage_complete"])
         self.assertEqual((usage["event"], usage["total"], usage["cached"]), ("usage", 371, 123))
-        self.assertEqual(failure, {"ok": False, "error": "TaskTokenBudgetExceeded"})
+        self.assertTrue(failure["session_id"])
+        self.assertEqual(failure, {"ok": False, "error": "TaskTokenBudgetExceeded",
+                                   "session_id": failure["session_id"], "recovery_required": False})
         self.assertTrue(success["ok"])
         self.assertFalse((self.root / "unexpected").exists())
 

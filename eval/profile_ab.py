@@ -300,9 +300,9 @@ def summarize(rows):
     groups = {}
     for row in rows:
         key = (row["model"], row["profile"], row.get("prompt_profile", row["profile"]),
-               row.get("feedback", "visible"))
+               row.get("feedback", "visible"), row.get("build"))
         groups.setdefault(key, []).append(row)
-    for (model, profile, prompt_profile, feedback), tasks in groups.items():
+    for (model, profile, prompt_profile, feedback, build), tasks in groups.items():
         passed = sum(r["passed"] for r in tasks)
         result = dict(model=model, profile=profile, prompt_profile=prompt_profile, feedback=feedback,
                       attempts=len(tasks), passed=passed,
@@ -313,6 +313,8 @@ def summarize(rows):
             result[key] = sum(values) if None not in values else None
         for key in ("uncached", "seconds", "repeats"):
             result[key + "_per_success"] = result[key] / passed if passed and result[key] is not None else None
+        if build:
+            result["build"] = build
         yield result
 
 
@@ -334,6 +336,8 @@ def conditions(prompts, feedback, order):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--bin", type=Path, default=Path("zig-out/bin/scoot"))
+    cli.add_argument("--baseline-bin", type=Path,
+                     help="pair each condition with another binary, alternating which runs first")
     cli.add_argument("--base-url", default="http://127.0.0.1:8900/v1", type=local_url)
     cli.add_argument("--model", action="append", required=True, help="repeat to compare models")
     cli.add_argument("--timeout", type=int, default=150, help="wall seconds per attempt")
@@ -355,10 +359,19 @@ def main():
             for i, case in enumerate(cases):
                 if args.case and case.name not in args.case:
                     continue
-                for profile, prompt, mode in conditions(prompts, args.feedback, i + trial):
-                    rows.append(attempt(args.bin.resolve(), args.base_url, args.timeout, model,
-                                        profile, case, trial, prompt_profile=prompt,
-                                        prompts=prompts, feedback=mode))
+                for j, (profile, prompt, mode) in enumerate(conditions(prompts, args.feedback, i + trial)):
+                    builds = [("candidate", args.bin)]
+                    if args.baseline_bin:
+                        builds.append(("baseline", args.baseline_bin))
+                        if (i + j + trial) % 2:
+                            builds.reverse()
+                    for build, binary in builds:
+                        row = attempt(binary.resolve(), args.base_url, args.timeout, model,
+                                      profile, case, trial, prompt_profile=prompt,
+                                      prompts=prompts, feedback=mode)
+                        if args.baseline_bin:
+                            row["build"] = build
+                        rows.append(row)
     print(json.dumps(dict(tasks=rows, summary=list(summarize(rows))), indent=2))
 
 

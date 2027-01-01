@@ -20,6 +20,7 @@ const policy = @import("policy.zig");
 const secret = @import("secret.zig");
 const session = @import("session.zig");
 const recovery = @import("recovery.zig");
+const proc = @import("tools/proc.zig");
 const mcp = @import("tools/mcp.zig");
 const vault_mod = @import("vault.zig");
 
@@ -125,10 +126,10 @@ pub fn run(ctx: *Context) !void {
     const out = &out_writer.interface;
 
     // Enter alternate screen and enable SGR mouse wheel reporting; hide cursor during paint.
-    try out.writeAll("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
+    try out.writeAll("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[2J\x1b[H");
     try out.flush();
     defer {
-        out.writeAll("\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1049l") catch {};
+        out.writeAll("\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l") catch {};
         out.flush() catch {};
     }
 
@@ -148,12 +149,14 @@ pub fn run(ctx: *Context) !void {
         ctx.ag.events = null;
         ctx.ag.confirm = null;
         ctx.ag.steering = null;
+        ctx.ag.questions = null;
+        ctx.ag.progress_sink = null;
     }
 
     try ui.render();
 
     while (!ui.should_quit) {
-        const key = readKey(in_fd, ctx.io, null) catch break;
+        const key = ui.nextKey(null, if (ui.invalid_input) 0 else 1024 * 1024) catch break;
         try ui.handleKey(key);
         if (!ui.should_quit) try ui.render();
     }
@@ -186,44 +189,104 @@ const Key = union(enum) {
     ctrl_t,
     ctrl_u,
     ctrl_w,
+    paste_begin,
+    paste_end,
+    bad_paste,
     escape,
     none,
 };
 
-fn readByte(fd: std.posix.fd_t) !u8 {
-    var b: [1]u8 = undefined;
-    while (true) {
-        const rc = std.posix.system.read(fd, &b, 1);
-        if (rc == 1) return b[0];
-        if (rc == 0) return error.EndOfStream;
-        const e = std.posix.errno(rc);
-        if (e == .INTR) continue;
-        return error.ReadError;
-    }
-}
+const Keyboard = struct {
+    fd: std.posix.fd_t,
+    // Read ahead while the agent is busy without interpreting ordinary keys.
+    // Polling is serialized with the editor and with confirmation callbacks.
+    buffer: [64 * 1024]u8 = undefined,
+    pos: usize = 0,
+    end: usize = 0,
+    pasting: bool = false,
+    matched: usize = 0,
+    const open = "\x1b[200~";
+    const close = "\x1b[201~";
 
-fn readByteTimeout(fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    while (true) {
-        const ready = std.posix.poll(&fds, timeout_ms) catch return null;
-        if (ready == 0) return null;
-        if ((fds[0].revents & std.posix.POLL.IN) == 0) return null;
-        return readByte(fd) catch null;
+    fn ready(self: *Keyboard, timeout_ms: i32) !bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        return try std.posix.poll(&fds, timeout_ms) != 0;
     }
-}
 
-// A truncated UTF-8 sequence must not hold the session past the deadline.
-fn keyByte(fd: std.posix.fd_t, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !u8 {
-    if (deadline != null) {
-        const timeout = try @import("tools/proc.zig").withinDeadline(io, deadline, std.math.maxInt(i32));
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, @intCast(timeout)) == 0) return error.TaskTimeout;
+    fn fill(self: *Keyboard) ![]const u8 {
+        if (self.pos == self.end) {
+            self.pos = 0;
+            self.end = 0;
+        }
+        const start = self.end;
+        if (start == self.buffer.len) return error.InputOverflow;
+        while (true) {
+            const rc = std.posix.system.read(self.fd, self.buffer[start..].ptr, self.buffer.len - start);
+            if (rc == 0) return error.EndOfStream;
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    self.end += @intCast(rc);
+                    return self.buffer[start..self.end];
+                },
+                .INTR => continue,
+                else => return error.ReadError,
+            }
+        }
     }
-    return readByte(fd);
-}
 
-fn readKey(fd: std.posix.fd_t, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !Key {
-    const b = try keyByte(fd, io, deadline);
+    fn pollCancel(raw: *anyopaque) bool {
+        const self: *Keyboard = @ptrCast(@alignCast(raw));
+        if (std.mem.indexOfScalar(u8, self.buffer[self.pos..self.end], 3) != null) return true;
+        while (self.ready(0) catch return true) {
+            if (std.mem.indexOfScalar(u8, self.fill() catch return true, 3) != null) return true;
+        }
+        return false;
+    }
+
+    // Track a paste split across the prompt boundary. Dropping only the
+    // opening marker would let a late 'y' or CR answer a confirmation.
+    fn marker(self: *Keyboard, ch: u8) bool {
+        const seq = if (self.pasting) close else open;
+        self.matched = if (ch == seq[self.matched]) self.matched + 1 else @intFromBool(ch == 0x1b);
+        if (self.matched < seq.len) return false;
+        self.pasting = !self.pasting;
+        self.matched = 0;
+        return true;
+    }
+
+    fn discard(self: *Keyboard) void {
+        for (self.buffer[self.pos..self.end]) |b| _ = self.marker(b);
+        self.pos = self.end;
+        if (!self.pasting and self.matched > 0) {
+            self.matched = 0;
+            self.pasting = true; // ambiguous prefix: quarantine until end or Ctrl-C
+        }
+    }
+
+    fn readByte(self: *Keyboard) !u8 {
+        if (self.pos == self.end) _ = try self.fill();
+        const b = self.buffer[self.pos];
+        self.buffer[self.pos] = 0;
+        self.pos += 1;
+        return b;
+    }
+
+    fn readByteTimeout(self: *Keyboard, timeout_ms: i32) ?u8 {
+        if (self.pos == self.end and !(self.ready(timeout_ms) catch return null)) return null;
+        return self.readByte() catch null;
+    }
+
+    fn keyByte(self: *Keyboard, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !u8 {
+        if (deadline != null and self.pos == self.end) {
+            const timeout = try proc.withinDeadline(io, deadline, std.math.maxInt(i32));
+            if (!try self.ready(@intCast(timeout))) return error.TaskTimeout;
+        }
+        return self.readByte();
+    }
+};
+
+fn readKey(keys: *Keyboard, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !Key {
+    const b = try keys.keyByte(io, deadline);
     return switch (b) {
         '\r' => .enter,
         '\n' => .newline,
@@ -239,14 +302,14 @@ fn readKey(fd: std.posix.fd_t, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !K
         20 => .ctrl_t,
         21 => .ctrl_u,
         23 => .ctrl_w,
-        0x1b => parseEscape(fd),
+        0x1b => try parseEscape(keys, io, deadline),
         else => blk: {
             if (b < 0x20) break :blk .none;
             const seq_len = std.unicode.utf8ByteSequenceLength(b) catch break :blk .none;
             var buf = [4]u8{ b, 0, 0, 0 };
             var i: usize = 1;
             while (i < seq_len) : (i += 1) {
-                buf[i] = try keyByte(fd, io, deadline);
+                buf[i] = try keys.keyByte(io, deadline);
             }
             if (!std.unicode.utf8ValidateSlice(buf[0..seq_len])) break :blk .none;
             break :blk .{ .utf8 = .{ .bytes = buf, .len = @intCast(seq_len) } };
@@ -254,14 +317,15 @@ fn readKey(fd: std.posix.fd_t, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !K
     };
 }
 
-fn parseEscape(fd: std.posix.fd_t) Key {
+fn parseEscape(keys: *Keyboard, io: std.Io, deadline: ?std.Io.Clock.Timestamp) anyerror!Key {
     // Use a short poll timeout so a bare Esc press returns `.escape` immediately
     // without blocking, while multi-byte escape sequences are consumed in full.
-    const b1 = readByteTimeout(fd, 25) orelse return .escape;
+    const b1 = keys.readByteTimeout(25) orelse return .escape;
+    if (b1 == 3) return .ctrl_c;
     if (b1 == '\r' or b1 == '\n') return .newline; // Alt+Enter -> newline
     if (b1 == 0x1b) {
         // Double-ESC (e.g. macOS Option+Up/Down sends `\x1b\x1bOA` / `\x1b\x1bOB`).
-        const inner = parseEscape(fd);
+        const inner = try parseEscape(keys, io, deadline);
         return switch (inner) {
             .up, .scroll_up => .scroll_up,
             .down, .scroll_down => .scroll_down,
@@ -271,14 +335,21 @@ fn parseEscape(fd: std.posix.fd_t) Key {
         };
     }
     if (b1 == 'O') {
-        const b2 = readByteTimeout(fd, 25) orelse return .none;
+        const b2 = keys.readByteTimeout(25) orelse return .none;
         return decodeSs3(b2);
     }
     if (b1 == '[') {
         var csi: [64]u8 = undefined;
         var n: usize = 0;
         while (n < csi.len) {
-            const ch = readByteTimeout(fd, 25) orelse break;
+            const ch = keys.readByteTimeout(25) orelse blk: {
+                if (!std.mem.startsWith(u8, "200~", csi[0..n])) break;
+                break :blk keys.keyByte(io, deadline) catch |err| {
+                    keys.pasting = true; // a late paste must not become a command
+                    return err;
+                };
+            };
+            if (ch == 3) return .ctrl_c;
             csi[n] = ch;
             n += 1;
             // X10 mouse sequence (`\x1b[M` + 3 raw bytes)
@@ -286,7 +357,7 @@ fn parseEscape(fd: std.posix.fd_t) Key {
                 var mb: [3]u8 = undefined;
                 var mi: usize = 0;
                 while (mi < 3) : (mi += 1) {
-                    mb[mi] = readByteTimeout(fd, 25) orelse return .none;
+                    mb[mi] = keys.readByteTimeout(25) orelse return .none;
                 }
                 const btn = mb[0];
                 if (btn == 96) return .scroll_up; // 32 + 64
@@ -347,7 +418,9 @@ fn decodeCsi(seq: []const u8) Key {
             4, 8 => .end,
             5 => .page_up,
             6 => .page_down,
-            else => .none, // includes bracketed paste 200~/201~
+            200 => .paste_begin,
+            201 => .paste_end,
+            else => .none,
         };
     }
     // Modified navigation keys like `1;2A` (Shift+Up), `1;5A` (Ctrl+Up), `1;3B` (Alt+Down)
@@ -362,7 +435,8 @@ fn decodeCsi(seq: []const u8) Key {
 
 const UiState = struct {
     ctx: *Context,
-    in_fd: std.posix.fd_t,
+    keys: Keyboard,
+    invalid_input: bool = false,
     out_fd: std.posix.fd_t,
     out: *std.Io.Writer,
     blocks: std.ArrayList(Block) = .empty,
@@ -386,7 +460,7 @@ const UiState = struct {
     fn init(ctx: *Context, in_fd: std.posix.fd_t, out_fd: std.posix.fd_t, out: *std.Io.Writer) UiState {
         return .{
             .ctx = ctx,
-            .in_fd = in_fd,
+            .keys = .{ .fd = in_fd },
             .out_fd = out_fd,
             .out = out,
         };
@@ -468,8 +542,63 @@ const UiState = struct {
         self.scroll_offset = 0;
     }
 
+    // A bracketed paste is one edit. Never route its CR or control bytes
+    // through the command, steering, vault or authorization key bindings.
+    fn nextKey(self: *UiState, deadline: ?std.Io.Clock.Timestamp, limit: usize) !Key {
+        const keys = &self.keys;
+        const discard = keys.pasting or limit == 0;
+        if (!keys.pasting) {
+            const key = try readKey(keys, self.ctx.io, deadline);
+            if (key != .paste_begin) return key;
+            keys.pasting = true;
+        }
+        var buf: std.ArrayList(u8) = .empty;
+        const vault = self.pending_vault_name != null;
+        defer {
+            if (vault) std.crypto.secureZero(u8, buf.items);
+            buf.deinit(self.ctx.gpa);
+        }
+        var cr = false;
+        while (true) {
+            const b = try keys.keyByte(self.ctx.io, deadline);
+            if (keys.marker(b)) break;
+            if (b == 3) {
+                keys.pasting = false;
+                keys.matched = 0;
+                return .ctrl_c;
+            }
+            if (discard or keys.matched > 0 or buf.items.len > limit) continue;
+            if (b == '\r' or b == '\n') {
+                if (!vault and !(cr and b == '\n')) try buf.append(self.ctx.gpa, '\n');
+            } else if ((b >= 32 and b != 127) or b == '\t') {
+                try buf.append(self.ctx.gpa, b);
+            }
+            cr = b == '\r';
+        }
+        if (discard) return .none;
+        const used = if (vault) self.secret_buf.items.len else self.input.items.len;
+        if (used + buf.items.len > limit or !std.unicode.utf8ValidateSlice(buf.items)) return .bad_paste;
+        if (vault) {
+            try self.secret_buf.appendSlice(self.ctx.gpa, buf.items);
+        } else {
+            try insertSlice(self.ctx.gpa, &self.input, self.cursor, buf.items);
+            self.cursor += buf.items.len;
+        }
+        return .none;
+    }
+
     fn handleKey(self: *UiState, key: Key) !void {
         const gpa = self.ctx.gpa;
+        if (key == .bad_paste) {
+            self.invalid_input = true;
+            self.status = "Invalid paste or over 1 MiB · Ctrl-U clears";
+            return;
+        }
+        if (self.invalid_input) {
+            if (key != .ctrl_u and key != .ctrl_c) return;
+            self.invalid_input = false;
+            self.status = "Input cleared.";
+        }
         if (self.pending_vault_name != null) {
             try self.handleSecretInputKey(key);
             return;
@@ -648,16 +777,31 @@ const UiState = struct {
                 \\/vault [list|set|rm]   Manage encrypted vault secrets (reference as vault:<name>)
                 \\/usage                 Show session token usage, cache hits, and speed
                 \\/steer                 Toggle input after each tool batch (default off)
+                \\/questions             Toggle optional model questions (default off)
+                \\/progress              Toggle long task progress reports (default off)
                 \\/think                 Toggle expanded reasoning trace (default: collapsed)
                 \\/mouse                 Toggle mouse wheel scrolling (hold Option/Shift to select text)
                 \\/skills                List loaded skills
+                \\/skill NAME [task]     Activate a skill for this request
                 \\/sessions              List recent saved sessions
                 \\/resume <id>           Load a saved session
                 \\/fork                  Branch this saved session and switch to it
                 \\/exit                  Save session and quit
                 \\
-                \\Keys: Enter=send, Alt+Enter/Ctrl-J=newline, PgUp/PgDn=scroll, Ctrl-T=think, Up/Down=history, Ctrl-C=clear/quit
+                \\Keys: Enter=send, Alt+Enter/Ctrl-J=newline, PgUp/PgDn=scroll, Ctrl-T=think, Up/Down=history, Ctrl-C=cancel/clear/quit
             );
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "/questions") and arg.len == 0) {
+            const ag = self.ctx.ag;
+            ag.questions = if (ag.questions == null) .{ .ctx = self, .askFn = onQuestion } else null;
+            self.status = if (ag.questions != null) "Questions on · Answers do not grant permissions" else "Questions off";
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "/progress") and arg.len == 0) {
+            const ag = self.ctx.ag;
+            ag.progress_sink = if (ag.progress_sink == null) .{ .ctx = self, .reportFn = onProgress } else null;
+            self.status = if (ag.progress_sink != null) "Progress on" else "Progress off";
             return;
         }
         if (std.mem.eql(u8, cmd, "/steer")) {
@@ -687,11 +831,14 @@ const UiState = struct {
             return;
         }
         if (std.mem.eql(u8, cmd, "/clear")) {
-            if (try self.recoveryBlocked(self.ctx.sess.id)) return;
             const id = try session.newId(gpa, self.ctx.io, "tui");
+            errdefer if (self.ctx.sess.id.ptr != id.ptr) gpa.free(id);
+            self.clearBlocks();
+            // Keep the recovery instruction visible. The new session has
+            // its own ID and never acknowledges or replays the old journal.
+            _ = try self.recoveryBlocked(self.ctx.sess.id);
             self.replaceSession(id);
             try self.ctx.sess.append(gpa, .system, agent.system_prompt);
-            self.clearBlocks();
             try self.addBlock(.notice, "Cleared", "Started a fresh conversation.");
             return;
         }
@@ -781,16 +928,25 @@ const UiState = struct {
             try self.addBlock(.notice, "Usage", aw_u.written());
             return;
         }
+        if (std.mem.eql(u8, cmd, "/skill")) {
+            const name = it.next() orelse return self.addBlock(.err, "Skills", "Use /skill NAME [task]");
+            self.ctx.ag.manual_skill = name;
+            defer self.ctx.ag.manual_skill = null;
+            const prompt = try std.fmt.allocPrint(gpa, "Use the skill {s}. {s}", .{ name, it.rest() });
+            defer gpa.free(prompt);
+            return self.submitPrompt(prompt);
+        }
         if (std.mem.eql(u8, cmd, "/skills")) {
-            if (self.ctx.ag.skills.len == 0) {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const all = self.ctx.cfg.discoverSkills(arena_state.allocator(), self.ctx.io);
+            if (all.len == 0) {
                 try self.addBlock(.notice, "Skills", "No skills loaded.");
                 return;
             }
-            var arena_state = std.heap.ArenaAllocator.init(gpa);
-            defer arena_state.deinit();
             var aw: std.Io.Writer.Allocating = .init(arena_state.allocator());
-            for (self.ctx.ag.skills) |s| {
-                try aw.writer.print("• {s}  ({s})\n", .{ s.name, s.dir });
+            for (all) |s| {
+                try aw.writer.print("• {s}{s}  ({s})\n", .{ s.name, if (s.manual) " (manual)" else "", s.dir });
             }
             try self.addBlock(.notice, "Skills", aw.written());
             return;
@@ -1240,7 +1396,19 @@ const UiState = struct {
             return;
         };
         defer self.ctx.sess.turn.release();
+        var snapshot = std.heap.ArenaAllocator.init(gpa);
+        defer snapshot.deinit();
+        const old_skills = self.ctx.ag.skills;
+        defer self.ctx.ag.skills = old_skills;
+        self.ctx.ag.skills = self.ctx.cfg.discoverSkills(snapshot.allocator(), self.ctx.io);
+        if (self.ctx.ag.manual_skill) |name| {
+            for (self.ctx.ag.skills) |s| {
+                if (std.mem.eql(u8, s.name, name)) break;
+            } else return self.addBlock(.err, "Skills", "Unknown skill");
+        }
         try self.addBlock(.user, "You", prompt);
+        const before = self.ctx.sess.archive.items.len;
+        const group = self.ctx.sess.context.group;
         try self.ctx.sess.append(gpa, .user, prompt);
         self.busy = true;
         self.active_reasoning_idx = null;
@@ -1248,12 +1416,27 @@ const UiState = struct {
         self.status = "Thinking...";
         try self.render();
 
+        var cancel: proc.Cancellation = .{ .ctx = &self.keys, .pollFn = Keyboard.pollCancel };
+        self.ctx.ag.cancellation = &cancel;
+        defer self.ctx.ag.cancellation = null;
         const reply = self.ctx.ag.run(gpa, self.ctx.sess) catch |err| {
+            if (err == error.Cancelled or err == error.TaskTimeout) {
+                self.keys.discard();
+                // An unanswered prompt must not be silently run with the
+                // next turn. Once a journal exists, recovery owns the batch.
+                const sess = self.ctx.sess;
+                if (!sess.needs_reload and sess.archive.items.len == before + 1) {
+                    const m = sess.archive.pop().?;
+                    _ = sess.messages.pop();
+                    gpa.free(m.content);
+                    sess.context.group = group;
+                }
+            }
             self.busy = false;
             self.finishActiveReasoning();
             self.active_assistant_idx = null;
             var buf: [512]u8 = undefined;
-            const detail = self.ctx.client.lastErrorBody();
+            const detail = if (err == error.BackendError) self.ctx.client.lastErrorBody() else "";
             const msg = if (detail.len > 0)
                 std.fmt.bufPrint(&buf, "{s} (HTTP {d}): {s}", .{ @errorName(err), self.ctx.client.last_error_status, previewText(detail, 200) }) catch @errorName(err)
             else
@@ -1317,7 +1500,10 @@ const UiState = struct {
             },
             .tool_result => |r| {
                 const kind: BlockKind = if (r.denied) .tool_denied else .tool_result;
-                self.addBlock(kind, r.name, previewText(r.output, 320)) catch {};
+                const failed = if (r.receipt) |entry| entry.status == .@"error" or (entry.code orelse 0) != 0 else false;
+                if (failed and std.mem.eql(u8, r.name, "bash")) {
+                    self.commandFailure(r.output) catch {};
+                } else self.addBlock(kind, r.name, previewText(r.output, 320)) catch {};
                 self.render() catch {};
             },
             .final => |f| {
@@ -1335,8 +1521,65 @@ const UiState = struct {
         }
     }
 
+    // Log.format already stripped ANSI and redacted secrets. Work only from
+    // that safe result, never from the raw capture or an output cache file.
+    fn commandFailure(self: *UiState, result: []const u8) !void {
+        const split = std.mem.indexOfScalar(u8, result, '\n') orelse result.len;
+        const header = result[0..split];
+        const status = header[0 .. std.mem.indexOf(u8, header, " [") orelse header.len];
+        var tail = std.mem.trimEnd(u8, result[split..], " \t\r\n");
+        var lines: [3][]const u8 = undefined;
+        var n: usize = 0;
+        var clipped = status.len != header.len;
+        while (n < lines.len and tail.len != 0) {
+            const start = if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |i| i + 1 else 0;
+            const line = tail[start..];
+            tail = std.mem.trimEnd(u8, tail[0..start], " \t\r\n");
+            if (std.mem.eql(u8, line, "--- stderr ---") or std.mem.eql(u8, line, "--- stdout ---")) continue;
+            lines[n] = @import("output_log.zig").suffix(line, 144);
+            clipped = clipped or line.len != lines[n].len;
+            n += 1;
+        }
+        var buf: [128]u8 = undefined;
+        const title = try std.fmt.bufPrint(&buf, "bash · {s}{s}", .{ status, if (clipped or tail.len > 0) " · truncated" else "" });
+        var body: [3 * 145]u8 = undefined;
+        var used: usize = 0;
+        while (n > 0) {
+            n -= 1;
+            for (lines[n]) |b| {
+                body[used] = if (b < 32 or b == 127) ' ' else b;
+                used += 1;
+            }
+            if (n != 0) {
+                body[used] = '\n';
+                used += 1;
+            }
+        }
+        try self.addBlock(.err, title, body[0..used]);
+    }
+
+    fn onProgress(raw: *anyopaque, turn: u32, elapsed_ms: u64, count: usize) void {
+        const self: *UiState = @ptrCast(@alignCast(raw));
+        var buf: [96]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "Turn {d} · {d} tool results · {d}s", .{ turn, count, elapsed_ms / 1000 }) catch return;
+        self.addBlock(.notice, "Progress", detail) catch return;
+        self.render() catch {};
+    }
+
+    fn onQuestion(raw: *anyopaque, arena: std.mem.Allocator, _: []const u8, question: []const u8, deadline: ?std.Io.Clock.Timestamp) anyerror!?[]const u8 {
+        const self: *UiState = @ptrCast(@alignCast(raw));
+        try proc.checkCancel(self.ctx.ag.cancellation);
+        self.keys.discard();
+        try self.addBlock(.notice, "Question", question);
+        return self.editNote(arena, deadline, true);
+    }
+
     fn onSteer(raw: *anyopaque, arena: std.mem.Allocator, _: u32, deadline: ?std.Io.Clock.Timestamp) anyerror!?[]const u8 {
         const self: *UiState = @ptrCast(@alignCast(raw));
+        return self.editNote(arena, deadline, false);
+    }
+
+    fn editNote(self: *UiState, arena: std.mem.Allocator, deadline: ?std.Io.Clock.Timestamp, question: bool) !?[]const u8 {
         self.busy = false;
         defer {
             self.busy = true;
@@ -1344,14 +1587,18 @@ const UiState = struct {
             self.cursor = 0;
             self.scroll_offset = 0;
         }
-        const prompt = "Steer · Enter sends · Empty continues · Ctrl-C cancels task";
+        const prompt = if (question)
+            "Answer · Enter sends · Esc or empty skips · Ctrl-C cancels task"
+        else
+            "Steer · Enter sends · Empty continues · Ctrl-C cancels task";
         self.status = prompt;
         try self.render();
         var overflow = false;
         while (true) {
-            const key = try readKey(self.in_fd, self.ctx.io, deadline);
+            const key = try self.nextKey(deadline, if (overflow) 0 else agent.Steering.max_bytes);
             switch (key) {
                 .ctrl_c, .ctrl_d => return error.Cancelled,
+                .escape => if (question) return null,
                 .ctrl_u => {
                     overflow = false;
                     self.status = prompt;
@@ -1361,23 +1608,22 @@ const UiState = struct {
                     if (overflow) continue;
                     const text = std.mem.trim(u8, self.input.items, " \t\r\n");
                     if (text.len == 0) return null;
-                    try self.addBlock(.user, "You", text);
+                    if (!question) try self.addBlock(.user, "You", text);
                     return try arena.dupe(u8, text);
                 },
                 // Reuse the editor without recalling history or running commands.
                 .up, .down, .ctrl_p, .ctrl_n, .ctrl_t => continue,
                 else => {
                     if (overflow) continue;
-                    try self.handleKey(key);
-                    if (self.input.items.len > agent.Steering.max_bytes) {
+                    if (key != .bad_paste) try self.handleKey(key);
+                    if (key == .bad_paste or self.input.items.len > agent.Steering.max_bytes) {
                         overflow = true;
                         self.status = "Over 4096 bytes · Ctrl-U clears · Ctrl-C cancels task";
                     }
                 },
             }
             // Paint once per paste rather than once per code point.
-            var fds = [_]std.posix.pollfd{.{ .fd = self.in_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (overflow or try std.posix.poll(&fds, 0) == 0) try self.render();
+            if (overflow or (self.keys.pos == self.keys.end and !try self.keys.ready(0))) try self.render();
         }
     }
 
@@ -1393,11 +1639,9 @@ const UiState = struct {
             "Allow {s}: {s}  [y] Yes  [a] Always  [n] No",
             .{ tool_name, summary },
         ) catch "Allow tool call? [y] Yes [a] Always [n] No";
-        if (self.ctx.ag.steering != null) {
-            // Discard type-ahead so a pasted steering line cannot grant approval.
-            const term = std.posix.tcgetattr(self.in_fd) catch return .deny;
-            std.posix.tcsetattr(self.in_fd, .FLUSH, term) catch return .deny;
-        }
+        const cancel = self.ctx.ag.cancellation.?;
+        proc.checkCancel(cancel) catch return .deny;
+        self.keys.discard();
         self.confirm_prompt = prompt;
         self.render() catch {};
         defer {
@@ -1406,10 +1650,14 @@ const UiState = struct {
         }
 
         while (true) {
-            const key = readKey(self.in_fd, self.ctx.io, null) catch return .deny;
+            const key = self.nextKey(cancel.deadline, 0) catch return .deny;
             switch (key) {
                 .enter => return .allow_once,
-                .escape, .ctrl_c => return .deny,
+                .escape => return .deny,
+                .ctrl_c => {
+                    cancel.requested = true;
+                    return .deny;
+                },
                 .scroll_up => {
                     self.scroll_offset += 3;
                     self.render() catch {};
@@ -2012,8 +2260,8 @@ test "tui: escape decoder handles SS3, SGR mouse wheel, modified arrows, and bra
     try std.testing.expectEqual(Key.scroll_down, decodeCsi("1;5B"));
     try std.testing.expectEqual(Key.page_up, decodeCsi("5~"));
     try std.testing.expectEqual(Key.page_down, decodeCsi("6~"));
-    try std.testing.expectEqual(Key.none, decodeCsi("200~"));
-    try std.testing.expectEqual(Key.none, decodeCsi("201~"));
+    try std.testing.expectEqual(Key.paste_begin, decodeCsi("200~"));
+    try std.testing.expectEqual(Key.paste_end, decodeCsi("201~"));
 }
 
 test "tui: tool args and result summaries strip raw JSON and clip cleanly" {

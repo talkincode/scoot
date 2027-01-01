@@ -12,6 +12,7 @@ const total_limit = 32 << 20;
 
 /// Bash execution options. Defaults are sandbox guardrails: bounded time and output.
 pub const Options = struct {
+    cancellation: ?*proc.Cancellation = null,
     /// Hard timeout in milliseconds. 0 means use the module default.
     timeout_ms: u64 = default_timeout_ms,
     /// Agent logs keep both ends and drain up to a combined hard ceiling.
@@ -162,6 +163,7 @@ fn collect(
     var buf: [8192]u8 = undefined;
     while (true) {
         try io.checkCancel();
+        try proc.checkCancel(opts.cancellation);
         if (Interrupts.pending.load(.monotonic) != 0) return error.Canceled;
         const remaining = deadline.durationFromNow(io).raw.nanoseconds;
         if (remaining <= 0) return error.Timeout;

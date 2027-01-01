@@ -64,11 +64,11 @@ Two optional limits under `[agent]` reset on each user request, even when contin
 
 Scoot continues text cut off by the model's output limit and retries blank replies. A reply gets at most two additional requests within `max_turns`. Continuations have no tools. A truncated tool batch fails before execution. On failure, check any effects of earlier completed batches before retrying.
 
-On an explicit `context_length_exceeded` error, Scoot compacts the active view and retries once only if the serialized request shrinks. It preserves the archive, current prompt, pins and latest tool receipts. If needed, the preview of an older long initial prompt is limited to 1 KiB.
+For `context_length_exceeded`, `context_window_exceeded` or `model_context_window_exceeded` in a provider's error code or type, Scoot retries once if compaction shrinks the serialized request. Under a hard local budget or provider overflow, an older, unpinned first goal may appear as a preview of at most 1 KiB. The archive keeps the original. Current instructions, steering notes, pins and the latest tool batch take priority.
 
 Temporary HTTP 429, 500, 502, 503 and 504 responses can trigger up to two retries with 200 and 400 ms backoff. Integer `Retry-After` seconds can extend the wait. Scoot returns the error if the value exceeds five seconds, is unsupported or cannot fit the remaining time. Compaction, delays and retries share one `backend.timeout_ms` deadline. Authentication failures, exhausted quota, generic HTTP 413 and interrupted streams do not trigger retries. Only the current model request is retried. Tools never replay.
 
-Scoot ignores SSE `data: null` keepalives and matches tool fragments by call ID, using `index` only when the match is unambiguous. An ambiguous fragment rejects the whole batch before any call runs.
+Scoot accepts SSE keepalives with `data: null`, `choices: null` or `choices: [null]` and processes usage trailers. It rejects errors and ambiguous candidates. Tool fragments match by call ID or an unambiguous index. A refusal in JSON or any streaming delta blocks the entire batch, including structured refusals delivered after tool calls.
 
 SSE accepts multiline `data:` events with up to 8 MiB of data per event. If the gateway explicitly rejects `stream_options` with HTTP 400 or 422 on the first turn before any output or tools, Scoot retries once without that parameter under the original deadline. Subsequent turns of this task keep that mode. With `max_total_tokens` enabled, the fallback uses non-streaming JSON and still stops if usage cannot be reconciled.
 
@@ -80,7 +80,7 @@ Long command previews show redacted head and tail excerpts, omitted amounts and 
 
 Clipped tool output can include a `[recall output_id=…]` marker. The model can use `recall` with that ID plus a query or a 1-based line offset and limit, including after resume. Scoot masks known secrets and stores up to eight plaintext outputs of up to 2 MiB each under `state/sessions/<id>.outputs/`. Entries expire after seven days and are removed on the next cache write for that session. Set `cache_outputs = false` under `[tools]` to disable this cache. This leaves existing files and normal session history in place.
 
-After tools run, the next model request includes the turn count, elapsed time and estimated context use. Set `budget_feedback = false` in `[agent]` to hide this automatic note. The model can still call `context_status`, pin up to four message groups with `context_pin` (4,096 bytes total, sequence 0 clears pins), or summarize older turns with `context_compact` (up to 2,048 bytes). Compaction preserves the original archive for `recall`. A context limit too small for required messages raises `ContextBudgetExceeded`.
+After tools run, Scoot attaches a budget note to the last tool result, even when a steering message follows it. It reuses up to 16 previous notes in the same run to keep request prefixes stable. It drops notes under context pressure or when rebuilding history. Automatic notes never change user text or enter the archive. Set `budget_feedback = false` in `[agent]` to hide this automatic note. The model can still call `context_status`, pin up to four message groups with `context_pin` (4,096 bytes total, sequence 0 clears pins), or summarize older turns with `context_compact` (up to 2,048 bytes). Compaction preserves the original archive for `recall`. A context limit too small for required messages raises `ContextBudgetExceeded`.
 
 For transcript searches, `recall` shows an excerpt around each `query` match. The one-based `offset` is an original message number. The hit `limit` defaults to 8 and tops out at 20. If the page ends with `... offset=N`, resume at `N`. Use `seq` with an optional `query` to inspect one message and `context` for up to three neighbors on each side. Pages fit within 8,192 bytes, one third of any history budget and the space available for this tool result. With `output_id`, pagination still counts lines.
 
@@ -103,6 +103,10 @@ Use the [paired evaluation](eval/README.md) to compare pass rate, uncached input
 
 Under `[skills]`, set `trusted_project_dirs = ["/absolute/physical/project"]` to restrict project skill discovery to exact physical directory matches. Use `[]` to disable project discovery or omit the setting to keep `include_project_skills` behavior. User skills and explicitly configured extra paths are unaffected.
 
+Skill discovery runs for each task in the current working directory, including after resume or fork. The tool and its list share one snapshot. Old generated lists stay in their original archive and are omitted from model requests.
+
+Set `disable-model-invocation: true` in `SKILL.md` front matter to hide a skill from automatic discovery and the model's `skill` tool. Use `/skills` or `scoot skills` to find manual skills and `/skill NAME [task]` in the TUI to enable one for a single request. This setting does not restrict file access or erase previous tool results.
+
 ### Project guidance
 
 To send a project's `AGENTS.md` to the model, set `project_instructions_dirs = ["/absolute/physical/project"]` under `[skills]`. The list is empty by default and independent of skill discovery. Only the exact physical working directory qualifies. Review the file before opting in.
@@ -119,17 +123,34 @@ All `tools/list` pages for a server share one `tools.timeout_ms` deadline. Each 
 
 ### Optional progress events
 
-Send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to `scoot serve` for newline-delimited progress before the usual final response. Omit both `events` and `steer` for one response per request. Progress rows contain metadata only and omit prompts, model text, tool arguments and output.
+Send `{"method":"run","params":{"goal":"inspect the project","events":true}}` to `scoot serve` for newline-delimited progress before the usual final response. With all optional flags omitted, each request still returns one line. Progress rows contain metadata only and omit prompts, model text, tool arguments and output.
 
 - `retry` reports a `reason` and the scheduled `wait_ms`. The stream also includes `compacted` and `tool_result` events when applicable.
 - On `usage` rows, `prompt`, `completion` and `cached` describe the current turn. Only use `cached` when `cached_known` is true. An explicit `prompt_tokens_details.cached_tokens` takes precedence, including zero. If absent, Scoot recognizes `prompt_cache_hit_tokens`. Missing, invalid or excessive counts are unknown.
 - `terminal` reports `status` (`success` or `error`), `total`, `usage_complete` and task-wide `cached_known`. The cumulative `total` on either event counts observed tokens and is complete only when `usage_complete` is true. The usual reply or error follows on the next line.
+
+Set `"session":true` in `params` for an early `{"event":"session","session_id":"…"}` row before the first model request. Runs using `session`, `events`, `steer`, `questions` or `progress` include `session_id` and `recovery_required` on failure once an ID exists. A true value means a pending journal exists. Inspect it with `scoot recover show <id>` before retrying. A null value means the check failed. An unfinished run is absent from `session.list`.
+
+### Terminal input and cancellation
+
+On terminals supporting bracketed paste, a multiline paste stays in the editor until Enter. CRLF, CR and LF become line breaks. The editor rejects invalid UTF-8 and pastes over 1 MiB. Ctrl-U clears the draft. Approvals require a fresh keypress. Without paste markers, a bare carriage return still acts as Enter.
+
+During a task, Ctrl-C cancels model requests, backoff, HTTP and MCP waits, stops the active shell process group and prevents later calls. The TUI stays open. Cancellation cannot undo completed work or guarantee a remote operation stopped. `/clear` starts a new session and leaves pending records intact. Failed shell commands show their status and up to three redacted tail lines with truncation indicated.
 
 ### Add instructions during a run
 
 Type `/steer` in the TUI to toggle a pause after each complete tool batch, before the next model turn. Type a note or press Enter to continue. Ctrl-C cancels the run and preserves pending receipts. The task deadline still applies. Approvals remain separate. Retries and text continuations do not prompt again. Notes are saved as user messages and must fit in 4,096 UTF-8 bytes.
 
 For `scoot serve`, send `{"method":"run","params":{"goal":"inspect","steer":true}}`. On each `{"event":"steer","turn":1}` row, send one newline-terminated response. Use `{"method":"steer","params":{"text":"also check tests"}}`, `{"method":"continue"}` or `{"method":"cancel"}`. This works with or without progress events. Zig hosts can pass a `Steering` callback to `runWithSteering`.
+
+### Optional questions and progress
+
+Use `/questions` in the TUI or send `{"method":"run","params":{"goal":"plan a migration","questions":true}}` to `serve`. Only opted-in hosts expose `request_user_input`. The model must ask one question at a time in a separate batch. This replaces the steering pause for that batch.
+
+- On `{"event":"question","id":"q-…","question":"Which region?"}`, reply with `{"method":"answer","params":{"id":"q-…","text":"west"}}` or `{"method":"skip","params":{"id":"q-…"}}` using the exact ID. Terminate each message with a newline.
+- In the TUI, Esc or empty Enter skips. Ctrl-C or the host command `{"method":"cancel"}` cancels. EOF, mismatched IDs and timeouts stop the run. Answers never approve a tool. Keep questions and answers within 4,096 UTF-8 bytes each. They enter the conversation, so avoid secrets.
+- `/progress` or `"progress":true` enables up to three local notices per run. At a tool batch boundary after five silent batches or 60 seconds, Scoot reports `turn`, `elapsed_ms` and `tool_results` without another model call. Visible model text, a question or an interactive steering pause resets the silence counter.
+- Zig hosts can use `runDetailedWithOptions` with `RunInfo`, `Questions` and `ProgressSink`. The result allocator owns the ID, including on errors. On success `RunInfo.session_id` aliases the returned ID.
 
 ### Review a task in a Git worktree
 
@@ -143,7 +164,7 @@ python3 scripts/scoot_review.py replay /tmp/scoot-review-01
 
 Replay lists existing edits, changed paths and exit status. To include selected progress metadata, use `record --serve-events DIR -- scoot serve` and request `events`. The helper never re-executes tools or undoes changes.
 
-The diff compares raw files before and after the run. It includes concurrent edits and non-ignored untracked files, skips submodules and only flags binary changes. Temporary copies need disk space. Keep the private directory and exports secure since diffs may contain sensitive text.
+The diff compares raw files before and after the run. It includes concurrent edits and non-ignored untracked files, skips submodules and only flags binary changes. Snapshot limits default to 10 MiB per file and 100 MiB across both snapshots. The helper checks for 64 MiB of free space after planned writes. Override these with `--max-file-bytes`, `--max-total-bytes` and `--min-free-bytes` before the directory argument. If either side is omitted, both sides are excluded from the diff. Check `omitted` events and `finish.complete` in the replay. The task's exit code is preserved even when coverage is partial. Keep the private directory and exports secure since diffs may contain sensitive text.
 
 ## Multi-Model Profiles
 
@@ -224,6 +245,10 @@ python3 eval/agent_smoke.py
 python3 eval/recovery_smoke.py
 python3 eval/p3_smoke.py
 python3 eval/p4_smoke.py
+python3 eval/p9_gateway_smoke.py
+python3 eval/p9_context_smoke.py
+python3 eval/p9_tui_smoke.py
+python3 eval/p11_interaction_smoke.py
 
 # Full hermetic E2E evaluation (size gate + live LLM + MCP + Vault + PTY TUI)
 make eval

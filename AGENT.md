@@ -16,11 +16,12 @@ Concise map and guardrails for contributors and coding agents working on Scoot.
 - `src/main.zig` — CLI arg parser, one-shot/piped execution, TUI/REPL launcher, `vault`, `mcp`, `skills`, `sessions`, `recover`, `schedule`, `daemon`, `serve`.
 - `src/tui.zig` — Pure-Zig raw-mode full-screen TUI (`termios` + ANSI, CJK wrapping, streaming viewport, inline `[y]/[a]/[n]` confirmation, masked `/vault set` editor).
 - `src/agent.zig` — Native tool-calling agent loop, built-in + discovered MCP tool dispatch, confirmation hook, context compaction, and `vault:<name>` HTTP interpolation.
-- `src/llm.zig` — OpenAI-compatible `/v1/chat/completions` client with SSE streaming (`delta.reasoning_content`, `delta.content`, chunked `delta.tool_calls`) and non-streaming fallback. Retry only the current request within its original deadline. Ignore SSE `data: null` keepalives. Match tool fragments by ID or an unambiguous index and reject ambiguous batches before dispatch.
+- `src/llm.zig` — OpenAI-compatible `/v1/chat/completions` client with SSE streaming (`delta.reasoning_content`, `delta.content`, chunked `delta.tool_calls`) and non-streaming fallback. Retry only the current request within its original deadline. Ignore empty SSE keepalives and reject the whole batch on structured refusal. Match tool fragments by ID or an unambiguous index and reject ambiguous batches before dispatch.
 - `src/vault.zig` — Local `XChaCha20-Poly1305` AEAD encrypted secret vault (machine-local `0600` keyfile or PBKDF2-HMAC-SHA256 passphrase via `SCOOT_VAULT_PASSPHRASE`).
 - `src/config.zig` / `src/toml.zig` / `src/paths.zig` / `src/secret.zig` — Config loading, env overrides, `~/.scoot` paths, and token resolution.
 - `src/policy.zig` — Execution guardrails (`confirm`, `guarded`, `readonly`, `unrestricted`/`yolo`).
 - `src/recovery.zig` — Locked per-session `.pending` journals, tool receipts, offline inspection and tool-free recovery summaries. Keep prompts, arguments and output out of the journal.
+- `src/api.zig` — Opt-in per-run callbacks for steering, questions and progress. Associate errors with a session before any tool dispatch. Only a matching answer can satisfy a question. Tool approvals use their own input path.
 - `src/session.zig` — JSONL session persistence and resume. Scope `-c` to the physical cwd. Preserve the original directory on explicit resume and bind legacy transcripts on save. Keep the stable `.turn.lock` separate from `.pending`. Fail fast on contention, require a reload for stale history and give `/clear` a fresh ID.
 - `src/compressor.zig` / `src/output_log.zig` / `src/audit.zig` / `src/obs.zig` — Tool-pair-safe compaction, clipped output recall, audit logging, and token truncation.
 - `src/skill.zig` — `SKILL.md` discovery and progressive loading (`~/.agents/skills`, `.agents/skills`, `~/.scoot/skills`). Apply `trusted_project_dirs` under `[skills]` only to automatic project discovery, with exact physical directory matches.
@@ -51,6 +52,10 @@ python3 eval/p8_project_smoke.py                              # trusted, bounded
 python3 eval/p8_steer_smoke.py                                # serve steering and cancellation
 python3 eval/p8_tui_smoke.py                                  # interactive steering and approvals
 python3 eval/p8_review_test.py                                # read-only Git review and metadata replay
+python3 eval/p9_gateway_smoke.py                              # Refusals, empty SSE events and overflow codes
+python3 eval/p9_context_smoke.py                              # Skill snapshots and hard context limits
+python3 eval/p9_tui_smoke.py                                  # Interrupts, paste, tool shutdown and failure tails
+python3 eval/p11_interaction_smoke.py                         # Run IDs, questions, progress and stable budget notes
 make eval                                                     # Full 11-case E2E + size gate
 python3 eval/run.py --skip-static                             # Fast live E2E loop
 ```

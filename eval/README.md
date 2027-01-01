@@ -23,6 +23,10 @@ python3 eval/p8_project_smoke.py
 python3 eval/p8_steer_smoke.py
 python3 eval/p8_tui_smoke.py
 python3 eval/p8_review_test.py
+python3 eval/p9_gateway_smoke.py
+python3 eval/p9_context_smoke.py
+python3 eval/p9_tui_smoke.py
+python3 eval/p11_interaction_smoke.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -56,6 +60,8 @@ The P6 suites use a loopback gateway. `p6_protocol_smoke.py` checks JSON and SSE
 
 The P7 suites run offline against a separate binary or the default build. `p7_session_smoke.py` checks receipt validation, fork and recovery without replay. `p7_gateway_smoke.py` checks multiline SSE and size limits, bounded compatibility retries, usage and terminal events, and the final newline marker.
 
+The gateway, context and terminal suites cover refusals, empty choices, hard history limits, skill refresh, raw Ctrl-C during shell, HTTP, MCP and model waits, bracketed paste and redacted failures. The interaction suite checks recovery IDs, question correlation, progress limits and message prefix stability. The Git review tests exercise sparse files, copy races, disk budgets and partial coverage.
+
 The P8 suites exercise exact-directory project guidance, JSONL and terminal steering, compaction, interrupted tasks and approval boundaries. Pass the binary as the first argument to each smoke test. `p8_review_test.py` uses Git and Python temporary repositories to check pre-existing edits, change export and metadata filtering.
 
 ## Compare tool profiles on a local model
@@ -72,6 +78,8 @@ Use the optional matrix to vary the system prompt independently of the tools. Fo
 ```sh
 python3 eval/profile_ab.py --model Qwen4-35B-A3B-4bit --matrix --feedback both > /tmp/scoot-matrix.json
 ```
+
+Add `--baseline-bin /path/to/previous/scoot` to pair every condition with a reference executable. The runner alternates which binary runs first and reports separate `build` groups. Use identical system prompts for both builds when swapping prompts. Compare `pass_rate`, `uncached_per_success`, `seconds_per_success` and `repeats_per_success`. Cache counts depend on backend reporting and warm-up. A small run cannot establish a speedup.
 
 `--matrix` crosses both captured system prompts with both native tool profiles. The proxy swaps only the system prompt for the crossed pairs. `--feedback visible` keeps the final newline marker (default), `hidden` removes it from file read headers, and `both` runs each condition twice with identical inputs. File contents and writes stay byte-exact. The extra tasks cover copying a new file (`copy`), following a route across directories (`cross`) and following ten linked files (`long`, up to 16 turns). Their inputs vary by trial. Use repeated `--case` options to select tasks, including the original `lookup`, `edit` and `join`.
 

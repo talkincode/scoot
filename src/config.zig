@@ -640,6 +640,14 @@ pub const Config = struct {
         return raw;
     }
 
+    pub fn discoverSkills(self: Config, arena: std.mem.Allocator, io: std.Io) []const @import("skill.zig").Skill {
+        if (!self.skills.enabled) return &.{};
+        const paths_to_scan = self.skillPaths(arena, io) catch return &.{};
+        var registry: @import("skill.zig").Registry = .{};
+        registry.discoverAll(arena, io, paths_to_scan) catch return &.{};
+        return registry.skills.items;
+    }
+
     pub fn skillPaths(self: Config, arena: std.mem.Allocator, io: std.Io) ![]const []const u8 {
         var list: std.ArrayList([]const u8) = .empty;
         if (try self.projectSkills(arena, io)) |path| try list.append(arena, path);

@@ -53,6 +53,7 @@ pub const BuiltinTool = enum {
     context_status,
     context_pin,
     context_compact,
+    request_user_input,
     mcp_search,
     mcp_describe,
     mcp_call,
@@ -65,6 +66,19 @@ pub const Steering = struct {
     pub const max_bytes = 4096;
     ctx: *anyopaque,
     readFn: *const fn (*anyopaque, std.mem.Allocator, u32, ?std.Io.Clock.Timestamp) anyerror!?[]const u8,
+};
+
+/// Ask a single question using a fresh opaque ID. Return an answer in the
+/// supplied arena, null for an explicit skip, or error.Cancelled to abort.
+pub const Questions = struct {
+    ctx: *anyopaque,
+    askFn: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?std.Io.Clock.Timestamp) anyerror!?[]const u8,
+};
+
+/// Metadata-only notices. No extra model calls are made for them.
+pub const ProgressSink = struct {
+    ctx: *anyopaque,
+    reportFn: *const fn (*anyopaque, u32, u64, usize) void,
 };
 
 pub const Event = union(enum) {
@@ -121,7 +135,7 @@ pub const CompleteFn = *const fn (
     opts: llm.ChatOptions,
 ) anyerror!llm.Completion;
 
-pub const SkillRef = struct { name: []const u8, dir: []const u8 };
+pub const SkillRef = @import("skill.zig").Skill;
 
 const BashArgs = struct { command: []const u8 };
 const FileReadArgs = struct { path: []const u8, offset: ?usize = null, limit: ?usize = null };
@@ -138,10 +152,37 @@ const McpSearchArgs = struct { server: ?[]const u8 = null, query: []const u8 = "
 const CompactArgs = struct { summary: []const u8 };
 const PinArgs = struct { seq: usize };
 
+// Parse a tool object once per validation or execution. Sharing scalar
+// decoders avoids specializing an entire JSON scanner for each tool.
 fn parseToolArgs(comptime T: type, arena: std.mem.Allocator, input: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, arena, input, .{
-        .ignore_unknown_fields = true,
-    }) catch error.MalformedArgs;
+    const args = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch return error.MalformedArgs;
+    if (args != .object) return error.MalformedArgs;
+    var result: T = undefined;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+        if (!try toolField(Field, arena, &args, name, &@field(result, name))) {
+            @field(result, name) = attrs.defaultValue(Field) orelse return error.MalformedArgs;
+        }
+    }
+    return result;
+}
+
+noinline fn toolField(comptime T: type, arena: std.mem.Allocator, args: *const std.json.Value, name: []const u8, dest: *T) !bool {
+    const v = args.object.get(name) orelse return false;
+    if (T == []const u8 or T == ?[]const u8) {
+        // Keep what was shown to the human and what will run identical.
+        if (v == .string) {
+            dest.* = v.string;
+        } else if (T == ?[]const u8 and v == .null) {
+            dest.* = null;
+        } else return error.MalformedArgs;
+    } else {
+        // A JSON float rounded up to 2^N cannot be converted to usize.
+        if ((T == usize or T == ?usize) and v == .float and
+            v.float >= @as(f64, @floatFromInt(std.math.maxInt(usize)))) return error.MalformedArgs;
+        dest.* = std.json.parseFromValueLeaky(T, arena, v, .{}) catch return error.MalformedArgs;
+    }
+    return true;
 }
 
 const builtin_tool_defs = [_]llm.ToolDef{
@@ -236,9 +277,11 @@ const continuation_prompt = "Continue the cut-off answer exactly where it stoppe
 /// Per-request state. Status footers and continuation prompts never enter the
 /// transcript, so recall, resume, and the pairing of tool calls stay exact.
 const Progress = struct {
+    cancellation: ?*tools.proc.Cancellation = null,
     started: std.Io.Clock.Timestamp,
     deadline: ?std.Io.Clock.Timestamp = null,
     project: ?[]const u8 = null,
+    manifest: []const u8 = "",
     spent: u64 = 0,
     turn: u32 = 0,
     compactions: u32 = 0,
@@ -247,8 +290,31 @@ const Progress = struct {
     schema_tokens: usize = 0,
     // Borrows from the persistent MCP catalog, never the request arena.
     selected: ?llm.ToolDef = null,
+    footers: [16]Footer = undefined,
+    footer_count: usize = 0,
+    want_footer: bool = false,
+    last_notice_ms: u64 = 0,
+    silent: u32 = 0,
+    notices: u8 = 0,
+    results: usize = 0,
+
+    fn report(self: *Progress, ag: *const Agent, spoke: bool, count: usize) void {
+        const sink = ag.progress_sink orelse return;
+        if (self.notices >= 3 or self.turn >= ag.max_turns) return;
+        self.results += count;
+        const elapsed: u64 = @intCast(self.started.untilNow(ag.io).raw.toMilliseconds());
+        self.silent += 1;
+        if (!spoke) {
+            if (self.silent < 5 and elapsed -| self.last_notice_ms < 60_000) return;
+            sink.reportFn(sink.ctx, self.turn, elapsed, self.results);
+            self.notices += 1;
+        }
+        self.last_notice_ms = elapsed;
+        self.silent = 0;
+    }
 
     fn checkTime(self: *const Progress, io: std.Io) !void {
+        try tools.proc.checkCancel(self.cancellation);
         if (self.deadline) |end| {
             if (end.durationFromNow(io).raw.nanoseconds <= 0) return error.TaskTimeout;
         }
@@ -258,7 +324,7 @@ const Progress = struct {
         return tools.proc.withinDeadline(ag.io, self.deadline, tools.proc.effectiveTimeoutMs(ag.tool_timeout_ms, default_ms));
     }
 
-    fn line(self: Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session) ![]const u8 {
+    fn line(self: *const Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session) ![]const u8 {
         const elapsed = self.started.untilNow(ag.io).raw.toMilliseconds();
         const used = compressor.historyBytes(sess.items());
         var text: std.Io.Writer.Allocating = .init(arena);
@@ -275,12 +341,26 @@ const Progress = struct {
         return text.written();
     }
 
+    // Freeze the small automatic annotations for this run only. The model
+    // can reuse prior request prefixes. History, recall and saved receipts
+    // always see the original bytes. History takes priority under pressure.
     const footer_bytes = 256;
+    const Footer = struct { index: usize, len: usize, text: [footer_bytes]u8 };
 
-    fn showFooter(ag: *const Agent, sess: *const session.Session) bool {
-        if (!ag.budget_feedback) return false;
-        const last = sess.last() orelse return false;
-        return last.role == .tool and footerForBatch(sess);
+    fn addFooter(self: *Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session) !void {
+        const history = sess.items();
+        var end = history.len;
+        if (end > 0 and history[end - 1].role == .user) end -= 1;
+        if (end == 0 or history[end - 1].role != .tool) return;
+        if (self.footer_count > 0 and self.footers[self.footer_count - 1].index == end - 1) return;
+        const line_text = try self.line(arena, ag, sess);
+        if (line_text.len >= footer_bytes) return;
+        if (self.footer_count == self.footers.len) self.footer_count = 0;
+        const note = &self.footers[self.footer_count];
+        note.index = end - 1;
+        note.len = line_text.len;
+        @memcpy(note.text[0..note.len], line_text);
+        self.footer_count += 1;
     }
 
     fn footerForBatch(sess: *const session.Session) bool {
@@ -288,39 +368,40 @@ const Progress = struct {
         return calls.len == 0 or !std.mem.eql(u8, calls[calls.len - 1].name, "context_status");
     }
 
-    fn messages(self: Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session, partial: []const u8) ![]const llm.Message {
+    fn messages(self: *Progress, arena: std.mem.Allocator, ag: *const Agent, sess: *const session.Session, partial: []const u8) ![]const llm.Message {
         const history = sess.items();
         // Only adapt Scoot's own prompt for the current request. An explicit
         // profile change on resume must not rewrite the original transcript.
         const minimal = ag.tool_profile == .minimal and history.len > 0 and history[0].role == .system and
             std.mem.eql(u8, history[0].content, system_prompt);
-        const footer = partial.len == 0 and showFooter(ag, sess);
-        if (!minimal and !footer and partial.len == 0 and self.project == null) return history;
-
-        const count = history.len + @intFromBool(self.project != null);
+        if (partial.len == 0 and self.want_footer) try self.addFooter(arena, ag, sess);
+        const extra = @as(usize, @intFromBool(self.manifest.len > 0)) + @intFromBool(self.project != null);
+        if (!minimal and self.footer_count == 0 and partial.len == 0 and extra == 0) return history;
+        const count = history.len + extra;
         const request = try arena.alloc(llm.Message, count + @as(usize, if (partial.len > 0) 2 else 0));
-        // Keep local project text out of the archive and the privileged
-        // system prefix. It must not travel to another directory on resume.
-        if (self.project) |project| {
-            var i: usize = 0;
-            while (i < history.len and history[i].role == .system) i += 1;
-            @memcpy(request[0..i], history[0..i]);
-            request[i] = .{ .role = .user, .content = project };
-            @memcpy(request[i + 1 .. count], history[i..]);
-        } else @memcpy(request[0..count], history);
+        // Current skill metadata and local guidance never travel with an
+        // archive. Project guidance always has ordinary user priority.
+        var prefix: usize = 0;
+        while (prefix < history.len and history[prefix].role == .system) prefix += 1;
+        @memcpy(request[0..prefix], history[0..prefix]);
+        if (self.manifest.len != 0) request[prefix] = .{ .role = .system, .content = self.manifest };
+        if (self.project) |project| request[prefix + extra - 1] = .{ .role = .user, .content = project };
+        @memcpy(request[prefix + extra .. count], history[prefix..]);
         if (minimal) request[0].content = minimal_prompt;
         if (partial.len > 0) {
             request[count] = .{ .role = .assistant, .content = partial };
             request[count + 1] = .{ .role = .user, .content = continuation_prompt };
-        } else if (footer) {
-            const last = &request[request.len - 1];
-            last.content = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ last.content, try self.line(arena, ag, sess) });
+        }
+        for (self.footers[0..self.footer_count]) |*note| {
+            const result = &request[note.index + extra];
+            result.content = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ result.content, note.text[0..note.len] });
         }
         return request;
     }
 };
 
 pub const Agent = struct {
+    cancellation: ?*tools.proc.Cancellation = null,
     io: std.Io,
     complete_ctx: *anyopaque,
     complete_fn: CompleteFn,
@@ -352,10 +433,13 @@ pub const Agent = struct {
     stream: bool = true,
     events: ?*const EventSink = null,
     steering: ?Steering = null,
+    questions: ?Questions = null,
+    progress_sink: ?ProgressSink = null,
     project_instructions_dirs: []const []const u8 = &.{},
     confirm: ?ConfirmHook = null,
     session_auto_approve: bool = false,
     skills: []const SkillRef = &.{},
+    manual_skill: ?[]const u8 = null,
     mcp: ?*tools.mcp.Manager = null,
     vault: ?*const vault_mod.Vault = null,
     usage: llm.Usage = .{},
@@ -411,30 +495,38 @@ pub const Agent = struct {
             over_tokens = self.last_turn_prompt_tokens > (avail * 85) / 100;
         }
         if (progress.history_limit != 0) {
+            if (progress.manifest.len >= progress.history_limit) return error.ContextBudgetExceeded;
+            progress.history_limit -= progress.manifest.len;
             if (progress.project) |project| {
                 if (project.len >= progress.history_limit) return error.ContextBudgetExceeded;
                 progress.history_limit -= project.len;
             }
-            const extra = if (partial_len > 0) partial_len + continuation_prompt.len else if (Progress.showFooter(self, sess)) @as(usize, Progress.footer_bytes) else 0;
+            const extra = if (partial_len > 0) partial_len + continuation_prompt.len else 0;
             if (extra >= progress.history_limit) return error.ContextBudgetExceeded;
             const limit = progress.history_limit - extra;
-            const used = compressor.historyBytes(sess.items());
+            var used = compressor.historyBytes(sess.items());
             if (used > limit or over_tokens) {
                 const target = if (used <= limit) (used * 65) / 100 else limit;
-                _ = try self.compact(backing, sess, progress, target, false);
-                if (compressor.historyBytes(sess.items()) > limit) return error.ContextBudgetExceeded;
+                _ = try self.compact(backing, sess, progress, target, if (used > limit) .hard else .soft);
+                used = compressor.historyBytes(sess.items());
+                if (used > limit) return error.ContextBudgetExceeded;
             }
+            const reserve: usize = if (partial_len == 0 and progress.want_footer) Progress.footer_bytes else 0;
+            if (used + reserve + progress.footer_count * Progress.footer_bytes > limit) progress.footer_count = 0;
+            if (used + reserve > limit) progress.want_footer = false;
         }
     }
 
-    fn compact(self: *Agent, backing: std.mem.Allocator, sess: *session.Session, progress: *Progress, target: usize, overflow: bool) !bool {
+    fn compact(self: *Agent, backing: std.mem.Allocator, sess: *session.Session, progress: *Progress, target: usize, reason: enum { soft, hard, provider }) !bool {
         if (!try self.compactor.compact(backing, sess, .{
             .keep_recent = 10,
             .target_budget_bytes = target,
-            .on_overflow = overflow,
+            .on_overflow = reason == .provider,
+            .over_budget = reason == .hard,
             .io = self.io,
         })) return false;
         self.last_turn_prompt_tokens = 0;
+        progress.footer_count = 0;
         progress.compactions += 1;
         self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
         return true;
@@ -444,15 +536,21 @@ pub const Agent = struct {
     /// response (with no tool calls) or `max_turns` is reached.
     pub fn run(self: *Agent, backing: std.mem.Allocator, sess: *session.Session) ![]const u8 {
         if (sess.needs_reload) return error.SessionReloadRequired;
-        var progress: Progress = .{ .started = .now(self.io, .awake) };
+        var progress: Progress = .{ .cancellation = self.cancellation, .started = .now(self.io, .awake) };
         if (self.task_timeout_ms != 0) progress.deadline = progress.started.addDuration(.{
             .clock = .awake,
             .raw = .fromMilliseconds(@intCast(@min(self.task_timeout_ms, std.math.maxInt(i64)))),
         });
+        if (self.cancellation) |cancel| cancel.deadline = progress.deadline;
         const previous = if (self.mcp) |mgr| mgr.task_deadline else null;
-        if (self.mcp) |mgr| mgr.task_deadline = progress.deadline;
+        const prev_cancel = if (self.mcp) |mgr| mgr.opts.cancellation else null;
+        if (self.mcp) |mgr| {
+            mgr.task_deadline = progress.deadline;
+            mgr.opts.cancellation = self.cancellation;
+        }
         defer if (self.mcp) |mgr| {
             mgr.task_deadline = previous;
+            mgr.opts.cancellation = prev_cancel;
         };
         const recovering = sess.journal.recovering;
         // A completion callback can explicitly cancel between turns. Keep
@@ -464,10 +562,16 @@ pub const Agent = struct {
             try sess.beginTurn(self.io, dir);
             if (!recovering) try recovery.requireClear(self.io, dir, sess.id);
         }
+        if (!recovering) if (self.mcp) |mgr| try mgr.reconnect();
         // Read once per run, even for a long-lived embedding. Never inject
         // project guidance while reconciling an interrupted task.
         var context = std.heap.ArenaAllocator.init(backing);
         defer context.deinit();
+        const available = self.skills;
+        defer self.skills = available;
+        const view = try @import("skill.zig").forModel(context.allocator(), if (recovering) &.{} else available, self.manual_skill);
+        self.skills = view.skills;
+        progress.manifest = view.manifest;
         if (!recovering and self.project_instructions_dirs.len != 0) {
             const a = context.allocator();
             if (try @import("config.zig").Config.projectInstructions(self.project_instructions_dirs, a, self.io)) |text| {
@@ -502,6 +606,7 @@ pub const Agent = struct {
                 .stream_options = if (omit_stream_options) .omit else if (turn == 0) .probe else .keep,
             };
             const opts = llm.ChatOptions{
+                .cancellation = self.cancellation,
                 .retry = &retry,
                 .remaining_tokens = if (self.max_total_tokens != 0) self.max_total_tokens - progress.spent else null,
                 .tools = tool_defs,
@@ -525,10 +630,10 @@ pub const Agent = struct {
                         self.usage.cached_known = false;
                     }
                     if (err == error.BackendError) try progress.checkTime(self.io);
-                    cancelled = err == error.Cancelled;
+                    cancelled = err == error.Cancelled and self.cancellation == null;
                     if (err != error.BackendError or !retry.context_overflow or shrunk or stream_bridge.emitted) return err;
                     const target = compressor.historyBytes(sess.items()) * 65 / 100;
-                    if (!try self.compact(backing, sess, &progress, target, true)) return err;
+                    if (!try self.compact(backing, sess, &progress, target, .provider)) return err;
                     shrunk = true;
                     continue;
                 };
@@ -601,7 +706,10 @@ pub const Agent = struct {
             for (completion.tool_calls) |tc| {
                 const args = std.mem.trimStart(u8, tc.arguments, " \t\r\n");
                 if (args.len == 0 or args[0] != '{' or !try std.json.validate(arena, args)) return error.IncompleteReply;
+                // Never pair a question with an action that depends on its answer.
+                if (completion.tool_calls.len != 1 and std.mem.eql(u8, tc.name, "request_user_input")) return error.UnexpectedToolCall;
             }
+            const asking = std.mem.eql(u8, completion.tool_calls[0].name, "request_user_input");
             retries = 0;
             progress.selected = null;
             // Execute each tool call and feed back matching role="tool" messages.
@@ -609,13 +717,13 @@ pub const Agent = struct {
             for (completion.tool_calls, 0..) |tc, i| {
                 try progress.checkTime(self.io);
                 if (self.audit) |lg| {
-                    const line = std.fmt.allocPrint(arena, "{s} {s}", .{ tc.name, tc.arguments }) catch tc.name;
+                    const line = if (asking) tc.name else std.fmt.allocPrint(arena, "{s} {s}", .{ tc.name, tc.arguments }) catch tc.name;
                     lg.log(.tool_call, self.redacted(arena, line)) catch {};
                 }
                 self.emitEvent(.{ .tool_start = .{
                     .turn = turn + 1,
                     .name = tc.name,
-                    .arguments = tc.arguments,
+                    .arguments = if (asking) "{}" else tc.arguments,
                 } });
 
                 var denied: ?[]const u8 = switch (self.guardTool(arena, tc.name, tc.arguments)) {
@@ -643,6 +751,9 @@ pub const Agent = struct {
                 try progress.checkTime(self.io);
                 if (i == 0) try sess.appendAssistantToolCalls(backing, completion.content, completion.tool_calls);
                 const kind = std.meta.stringToEnum(BuiltinTool, tc.name);
+                // A clear-and-repin can change active indices even when
+                // the final pin count is the same.
+                if (kind == .context_pin) progress.footer_count = 0;
                 var record: recovery.Entry = .{
                     .session_id = sess.id,
                     .turn = progress.turn,
@@ -675,28 +786,32 @@ pub const Agent = struct {
                 record.status = .returned;
                 const output = self.execTool(arena, sess, tc.name, tc.arguments, &progress, &record) catch |err| blk: {
                     // An unconfirmed group shutdown must leave the intent unknown.
-                    if (err == error.CommandTerminationFailed) return err;
+                    if (asking or err == error.CommandTerminationFailed or err == error.Cancelled) return err;
                     record.status = .@"error";
                     break :blk try toolErrorText(arena, err);
                 };
                 record.bytes = output.len;
                 if (self.sessions_dir != null) try sess.journal.append(record);
-                if (self.audit) |lg| lg.log(.observation, self.redacted(arena, output)) catch {};
+                if (self.audit) |lg| lg.log(.observation, if (asking) "request_user_input" else self.redacted(arena, output)) catch {};
                 self.emitEvent(.{ .tool_result = .{
                     .turn = turn + 1,
                     .name = tc.name,
-                    .output = output,
+                    .output = if (asking) "Question handled." else output,
                     .denied = false,
                     .receipt = record,
                 } });
                 try sess.appendToolResult(backing, tc.id, output);
                 try progress.checkTime(self.io);
             }
+            progress.want_footer = self.budget_feedback and Progress.footerForBatch(sess);
             if (sess.context.summary != old_summary) {
+                progress.footer_count = 0;
                 self.last_turn_prompt_tokens = 0;
                 progress.compactions += 1;
                 self.emitEvent(.{ .compacted = .{ .turn = progress.turn, .used_bytes = compressor.historyBytes(sess.items()) } });
             }
+            progress.report(self, asking or completion.content.len != 0 or self.steering != null, if (asking) 0 else completion.tool_calls.len);
+            if (asking) continue;
             // A steering note cannot interrupt an approval, split a tool
             // batch or replay it. Retries and text continuations never poll.
             if (self.steering) |hook| {
@@ -737,6 +852,11 @@ pub const Agent = struct {
             };
             try list.append(arena, d);
         }
+        if (self.questions != null) try list.append(arena, .{
+            .name = "request_user_input",
+            .description = "Ask one necessary clarification, alone in its batch. Never request secrets or tool approval. The user may skip.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]}",
+        });
         if (self.skills.len > 0) {
             try list.append(arena, skill_tool_def);
         }
@@ -764,7 +884,7 @@ pub const Agent = struct {
             return std.mem.startsWith(u8, name, "mcp__");
         };
         return switch (bt) {
-            .file_read, .grep, .glob, .outline, .skill, .recall, .context_status, .context_pin, .context_compact, .mcp_search, .mcp_describe => false,
+            .request_user_input, .file_read, .grep, .glob, .outline, .skill, .recall, .context_status, .context_pin, .context_compact, .mcp_search, .mcp_describe => false,
             .bash, .file_write, .file_edit, .mcp_call => true,
             .http_request => std.mem.indexOf(u8, raw_args, "\"POST\"") != null or
                 std.mem.indexOf(u8, raw_args, "\"PUT\"") != null or
@@ -793,6 +913,7 @@ pub const Agent = struct {
             .file_read, .grep, .glob, .outline => self.guardLocalRead(arena, bt, input),
             .file_write, .file_edit => self.guardWrite(arena, bt, input),
             .http_request => self.guardHttp(arena, input),
+            .request_user_input => if (self.questions == null) .{ .deny = "questions disabled" } else .allow,
             .skill, .recall, .context_status, .context_pin, .context_compact => .allow,
             .mcp_search, .mcp_describe, .mcp_call => blk: {
                 if (self.policy_mode == .readonly) break :blk .{ .deny = "MCP disabled in readonly mode" };
@@ -882,6 +1003,7 @@ pub const Agent = struct {
                 const args = try parseToolArgs(BashArgs, arena, input);
                 const environ_map = try self.subprocessEnviron(arena);
                 const res = try tools.bash.run(arena, self.io, args.command, .{
+                    .cancellation = self.cancellation,
                     .timeout_ms = try progress.toolTimeout(self, tools.bash.default_timeout_ms),
                     .environ_map = environ_map,
                     .capture_log = true,
@@ -939,6 +1061,7 @@ pub const Agent = struct {
                     }
                 }
                 const resp = try tools.http.request(arena, self.io, method, resolved_url, resolved_body, .{
+                    .cancellation = self.cancellation,
                     .timeout_ms = try progress.toolTimeout(self, tools.http.default_timeout_ms),
                     .ca_file = self.ca_file,
                     .extra_headers = hdrs.items,
@@ -960,6 +1083,16 @@ pub const Agent = struct {
                     cap = @min(cap, compressor.toolResultBudget(sess, progress.history_limit -| footer));
                 }
                 break :blk try formatRecall(arena, sess.archiveItems(), args, cap);
+            },
+            .request_user_input => blk: {
+                const hook = self.questions orelse return error.UnexpectedToolCall;
+                const args = try parseToolArgs(struct { question: []const u8 }, arena, input);
+                const question = try self.interactionText(arena, args.question);
+                const id = try session.newId(arena, self.io, "q");
+                const answer = try hook.askFn(hook.ctx, arena, id, question, progress.deadline);
+                try progress.checkTime(self.io);
+                if (answer) |text| break :blk try self.interactionText(arena, text);
+                break :blk "[Skipped] No answer or permission given.";
             },
             .context_status => progress.line(arena, self, sess),
             .context_pin => compressor.pin(arena, sess, (try parseToolArgs(PinArgs, arena, input)).seq),
@@ -1001,6 +1134,15 @@ pub const Agent = struct {
         const scrubbed = try arena.create(std.process.Environ.Map);
         scrubbed.* = try secret.scrubEnvForSubprocess(arena, source, self.secret_env_names);
         return scrubbed;
+    }
+
+    fn interactionText(self: *const Agent, arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+        if (raw.len > Steering.max_bytes or !std.unicode.utf8ValidateSlice(raw)) return error.InvalidAnswer;
+        const text = std.mem.trim(u8, raw, " \t\r\n");
+        if (text.len == 0) return error.InvalidAnswer;
+        for (text) |b| if ((b < 32 and b != '\n' and b != '\t') or b == 127) return error.InvalidAnswer;
+        const env = if (self.env) |map| try secret.collectSecretEnvValues(arena, map, self.secret_env_names) else &.{};
+        return secret.redactSecretsInText(arena, try secret.redactSecretsInText(arena, text, self.redact_secret_values), env);
     }
 
     fn redacted(self: *const Agent, arena: std.mem.Allocator, text: []const u8) []const u8 {
@@ -1233,6 +1375,47 @@ fn pathHasDotDot(p: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, p, "/\\");
     while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return true;
     return false;
+}
+
+test "tool arguments keep defaults, nested values and reject ambiguous or invalid input" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const args = try parseToolArgs(HttpArgs, a,
+        \\{"url":"https://example.test","body":null,"headers":{"key":"value"},"future":true}
+    );
+    try std.testing.expectEqualStrings("GET", args.method);
+    try std.testing.expect(args.body == null);
+    try std.testing.expectEqualStrings("value", args.headers.?.object.get("key").?.string);
+    const nested = try parseToolArgs(McpArgs, a,
+        \\{"name":"demo","arguments":{"count":2,"list":[true,null]}}
+    );
+    try std.testing.expectEqual(@as(i64, 2), nested.arguments.?.object.get("count").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), nested.arguments.?.object.get("list").?.array.items.len);
+    for ([_][]const u8{
+        "[]",                              "{}",                             "{\"path\":null}",                "{\"path\":[97]}",
+        "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"offset\":-1}", "{\"path\":\"a\",\"limit\":0.5}", "{\"path\":\"a\",\"offset\":1.8446744073709552e19}",
+    }) |bad| try std.testing.expectError(error.MalformedArgs, parseToolArgs(FileReadArgs, a, bad));
+}
+
+test "long silent batches report after one minute without an extra model call" {
+    const Probe = struct {
+        count: usize = 0,
+        fn report(ctx: *anyopaque, _: u32, _: u64, _: usize) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx));
+            probe.count += 1;
+        }
+    };
+    var probe: Probe = .{};
+    var ag = Agent.initGuard(std.testing.io);
+    ag.progress_sink = .{ .ctx = &probe, .reportFn = Probe.report };
+    var progress: Progress = .{
+        .turn = 1,
+        .started = std.Io.Clock.Timestamp.now(ag.io, .awake).addDuration(.{ .clock = .awake, .raw = .fromMilliseconds(-60_001) }),
+    };
+    progress.report(&ag, false, 2);
+    progress.report(&ag, false, 2);
+    try std.testing.expectEqual(1, probe.count);
 }
 
 test "agent: native tool call loop runs file_write, file_read, and returns final answer" {

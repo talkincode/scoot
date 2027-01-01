@@ -84,6 +84,10 @@ python3 eval/p8_project_smoke.py
 python3 eval/p8_steer_smoke.py
 python3 eval/p8_tui_smoke.py
 python3 eval/p8_review_test.py
+python3 eval/p9_gateway_smoke.py
+python3 eval/p9_context_smoke.py
+python3 eval/p9_tui_smoke.py
+python3 eval/p11_interaction_smoke.py
 
 # 6. CLI smoke — matches CI `zig build run -- --version`.
 step "CLI smoke (--version)"

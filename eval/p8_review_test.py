@@ -9,9 +9,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REVIEW = Path(__file__).resolve().parents[1] / "scripts" / "scoot_review.py"
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(REVIEW.parent))
+import scoot_review as review
 
 
 class ReviewTests(unittest.TestCase):
@@ -176,6 +181,127 @@ p.symlink_to("../outside")
         path.unlink()
         path.symlink_to(target / "note")
         self.assertEqual(self.invoke("diff", self.bundle, status=1), b"")
+
+    def test_default_skips_sparse_files_and_never_invents_a_deletion(self):
+        with (self.repo / "big").open("wb") as stream:
+            stream.truncate(12 << 20)
+        self.git("add", "big")
+        self.invoke("record", self.bundle, "--", sys.executable, "-c", """
+from pathlib import Path
+assert not list(Path("../review").glob("*/a/big"))
+Path("big").write_text("now small")
+Path("covered").write_text("hello")
+""")
+        patch = self.invoke("diff", self.bundle)
+        self.assertNotIn(b"big", patch)
+        self.assertIn(b"+hello", patch)
+        rows = self.replay()
+        omitted, = (r for r in rows if r["event"] == "omitted")
+        self.assertEqual((omitted["side"], omitted["path"], omitted["reason"]), ("before", "big", "file_limit"))
+        self.assertFalse(any(r.get("path") == "big" and r["event"] != "omitted" for r in rows))
+        self.assertFalse(rows[-1]["complete"])
+        self.assertEqual(rows[-1]["changed"], 1)
+
+    def test_growing_file_drops_both_sides_and_respects_exit(self):
+        (self.repo / "before").write_text("small")
+        self.git("add", "before")
+        self.invoke("record", "--max-file-bytes", "5", self.bundle, "--", sys.executable, "-c", """
+from pathlib import Path
+Path("before").write_text("larger")
+Path("new").write_text("aaaaaa")
+with Path("once").open("a") as f:
+    f.write("once")
+raise SystemExit(7)
+""", status=7)
+        self.assertEqual((self.repo / "once").read_text(), "once")
+        rows = self.replay()
+        self.assertEqual([(r["path"], r["side"]) for r in rows if r["event"] == "omitted"],
+                         [("before", "after"), ("new", "after")])
+        self.assertEqual([r["path"] for r in rows if r["event"] == "change"], ["once"])
+        self.assertEqual(rows[-1]["exit_code"], 7)
+        patch = self.invoke("diff", self.bundle)
+        self.assertNotIn(b"before", patch)
+        self.assertNotIn(b"aaaaaa", patch)
+        self.assertNotIn(b"small", patch)
+        self.assertIn(b"+once", patch)
+
+    def test_shared_total_includes_both_snapshots_and_symlinks(self):
+        (self.repo / "a").write_text("abc")
+        (self.repo / "b").symlink_to("abc")
+        self.invoke("record", "--max-total-bytes", "9", self.bundle, "--", sys.executable, "-c",
+                    'from pathlib import Path; Path("a").write_text("XYZ")')
+        rows = self.replay()
+        self.assertEqual(rows[-1]["snapshot_bytes"], 9)
+        self.assertEqual(rows[-1]["omitted"], 1)
+        self.assertEqual([(r["path"], r["reason"]) for r in rows if r["event"] == "omitted"],
+                         [("b", "total_limit")])
+        patch = self.invoke("diff", self.bundle)
+        self.assertNotIn(b"b/b", patch)
+        self.assertNotIn(b"a/b", patch)
+        self.assertIn(b"+XYZ", patch)
+
+    def test_free_space_reserve_preserves_task_and_protects_both_sides(self):
+        (self.repo / "a").write_text("one")
+        self.invoke("record", "--min-free-bytes", str(1 << 62), self.bundle, "--", sys.executable, "-c",
+                    'from pathlib import Path; Path("a").unlink(); Path("b").write_text("two")')
+        self.assertEqual((self.repo / "b").read_text(), "two")
+        self.assertEqual(self.invoke("diff", self.bundle), b"")
+        rows = self.replay()
+        self.assertEqual([(r["path"], r["side"], r["reason"]) for r in rows if r["event"] == "omitted"],
+                         [("a", "before", "free_space"), ("b", "after", "free_space")])
+        self.assertEqual((rows[-1]["changed"], rows[-1]["snapshot_bytes"]), (0, 0))
+
+    def test_exact_limit_and_negative_settings(self):
+        (self.repo / "a").write_text("1234")
+        for flag in ("--max-file-bytes", "--max-total-bytes", "--min-free-bytes"):
+            self.invoke("record", flag, "-1", self.bundle, "--", sys.executable, "-c",
+                        'open("ran", "w").close()', status=2)
+        self.assertFalse((self.repo / "ran").exists())
+        self.assertFalse(self.bundle.exists())
+        self.invoke("record", "--max-file-bytes", "4", "--max-total-bytes", "8",
+                    self.bundle, "--", sys.executable, "-c", "pass")
+        self.assertTrue(self.replay()[-1]["complete"])
+
+    def test_growth_during_copy_is_omitted_and_partial_copy_removed(self):
+        budget = review.Budget(max_file_bytes=4)
+        path = self.repo / "a"
+        path.write_text("1234")
+        check = budget.space
+
+        def grow(dest, size):
+            check(dest, size)
+            if budget.reserved:
+                path.write_text("12345")
+
+        with patch.object(budget, "space", grow):
+            dest = self.root / "snapshot"
+            _, _, _, result = review.snapshot(self.repo, dest, budget, "before")
+        self.assertEqual(result, {})
+        self.assertFalse((dest / "a").exists())
+        self.assertEqual(budget.omitted, {"a": ("before", "changed_during_capture")})
+
+    def test_incomplete_patch_never_publishes_partial_output(self):
+        for folder, data in (("a", "old"), ("b", "new")):
+            (self.root / folder).mkdir()
+            (self.root / folder / "x").write_text(data)
+        with (self.root / "patch").open("xb", buffering=0) as stream:
+            with self.assertRaises(review.Omitted):
+                review.git(self.root, "diff", "--no-index", "a", "b", patch=stream,
+                           budget=review.Budget(min_free_bytes=1 << 62), allowed=(0, 1))
+        self.assertEqual((self.root / "patch").read_bytes(), b"")
+
+    def test_question_progress_metadata_only(self):
+        events = [{"event": "question", "id": "private-id", "question": "private-text"},
+                  {"event": "progress", "turn": 8, "tool_results": 10, "detail": "private-report"},
+                  {"event": "session", "session_id": "private-id"}]
+        stream = b"".join(json.dumps(row).encode() + b"\n" for row in events)
+        forwarded = self.invoke("record", "--serve-events", self.bundle, "--", sys.executable,
+                                "-c", "import sys; sys.stdout.write(sys.stdin.read())", stdin=stream)
+        self.assertEqual(forwarded, stream)
+        rows = self.replay()
+        self.assertEqual([r["event"] for r in rows], ["start", "question", "progress", "finish"])
+        self.assertEqual(rows[2]["tool_results"], 10)
+        self.assertNotIn("private-", str(rows))
 
     def test_fresh_destination_required_outside_repo(self):
         self.bundle.mkdir()
