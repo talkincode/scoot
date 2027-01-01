@@ -383,7 +383,11 @@ pub const Agent = struct {
         if (self.sessions_dir) |dir| {
             if (!recovering) try recovery.requireClear(self.io, dir, sess.id);
         }
-        errdefer sess.interrupt();
+        // A completion callback can explicitly cancel between turns. Keep
+        // ownership until the caller saves a cancellation reply or closes
+        // the session. Other failures leave a journal for reconciliation.
+        var cancelled = false;
+        errdefer if (!cancelled) sess.interrupt();
         var progress: Progress = .{ .started = .now(self.io, .awake) };
         var partial: std.ArrayList(u8) = .empty;
         defer partial.deinit(backing);
@@ -401,7 +405,7 @@ pub const Agent = struct {
             if (partial.items.len == 0) self.emitEvent(.{ .thinking = .{ .turn = turn + 1 } });
 
             var stream_bridge = StreamBridge{ .agent = self };
-            const completion = try self.complete_fn(self.complete_ctx, arena, request, .{
+            const completion = self.complete_fn(self.complete_ctx, arena, request, .{
                 .tools = tool_defs,
                 .stream = self.stream,
                 .sink = if (self.events != null) .{
@@ -409,7 +413,10 @@ pub const Agent = struct {
                     .on_reasoning = StreamBridge.onReasoning,
                     .on_content = StreamBridge.onContent,
                 } else null,
-            });
+            }) catch |err| {
+                cancelled = err == error.Cancelled;
+                return err;
+            };
 
             if (completion.usage.has_usage) {
                 self.usage.add(completion.usage);
@@ -1063,6 +1070,7 @@ test "agent: confirm hook can deny a tool call gracefully" {
 
     const Brain = struct {
         step: usize = 0,
+        cancel: bool = false,
         fn complete(ctx: *anyopaque, arena: std.mem.Allocator, _: []const llm.Message, _: llm.ChatOptions) anyerror!llm.Completion {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.step += 1;
@@ -1074,7 +1082,7 @@ test "agent: confirm hook can deny a tool call gracefully" {
                         .arguments = "{\"command\":\"echo hi\"}",
                     }}),
                 },
-                else => .{ .content = "Understood, cancelled." },
+                else => if (self.cancel) error.Cancelled else .{ .content = "Understood, cancelled." },
             };
         }
     };
@@ -1101,6 +1109,21 @@ test "agent: confirm hook can deny a tool call gracefully" {
     defer gpa.free(reply);
     try std.testing.expectEqualStrings("Understood, cancelled.", reply);
     try std.testing.expect(std.mem.indexOf(u8, sess.items()[2].content, "Denied by user") != null);
+
+    // Explicit cancellation at a model boundary still allows the caller to
+    // publish a final reply without releasing the journal between operations.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    ag.sessions_dir = dir;
+    brain = .{ .cancel = true };
+    try sess.append(gpa, .user, "try again");
+    try std.testing.expectError(error.Cancelled, ag.run(gpa, &sess));
+    try std.testing.expectError(error.RecoveryRequired, recovery.requireClear(io, dir, sess.id));
+    try sess.append(gpa, .assistant, "Cancelled.");
+    try sess.persist(io, dir);
+    try recovery.requireClear(io, dir, sess.id);
 }
 
 test "agent: catalog approval names the real MCP tool and denial prevents dispatch" {
