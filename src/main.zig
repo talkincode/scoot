@@ -674,6 +674,7 @@ fn buildAgent(
 ) !scoot.agent.Agent {
     var ag = scoot.agent.Agent.initClient(&prep.client);
     ag.max_turns = cfg.agent.max_turns;
+    ag.project_instructions_dirs = cfg.skills.project_instructions_dirs;
     ag.task_timeout_ms = cfg.agent.task_timeout_ms;
     ag.max_total_tokens = cfg.agent.max_total_tokens;
     ag.tool_profile = try cfg.agent.toolProfile();
@@ -1421,6 +1422,58 @@ fn serveRunEvent(ctx: *anyopaque, ev: scoot.agent.RunEvent) void {
     out.flush() catch {};
 }
 
+const ServeRequest = struct {
+    id: ?std.json.Value = null,
+    method: []const u8 = "",
+    params: ?std.json.Value = null,
+
+    fn param(self: *const ServeRequest, key: []const u8) std.json.Value {
+        const p = self.params orelse return .null;
+        if (p != .object) return .null;
+        return p.object.get(key) orelse .null;
+    }
+
+    fn enabled(self: *const ServeRequest, key: []const u8) bool {
+        const value = self.param(key);
+        return value == .bool and value.bool;
+    }
+};
+
+const ServeSteering = struct {
+    partial: bool = false,
+    io: Io,
+    in: *Io.Reader,
+    out: *Io.Writer,
+
+    fn read(ctx: *anyopaque, arena: std.mem.Allocator, turn: u32, deadline: ?Io.Clock.Timestamp) anyerror!?[]const u8 {
+        const self: *ServeSteering = @ptrCast(@alignCast(ctx));
+        try self.out.print("{{\"event\":\"steer\",\"turn\":{d}}}\n", .{turn});
+        try self.out.flush();
+        // The reader may already hold a reply or a partial line. Poll only
+        // for new bytes and keep the original task deadline across reads.
+        var scanned: usize = 0;
+        while (std.mem.indexOfScalar(u8, self.in.buffered()[scanned..], '\n') == null) {
+            // An unfinished control line must never become a new run on EOF or timeout.
+            errdefer self.partial = self.in.bufferedLen() != 0;
+            scanned = self.in.bufferedLen();
+            if (scanned == self.in.buffer.len) return error.InvalidSteering;
+            if (deadline != null) {
+                const ms = try scoot.tools.proc.withinDeadline(self.io, deadline, std.math.maxInt(i32));
+                var fds = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                if (try std.posix.poll(&fds, @intCast(ms)) == 0) continue;
+            }
+            self.in.fillMore() catch return error.Cancelled;
+        }
+        const line = try readLine(self.in) orelse return error.Cancelled;
+        const req = std.json.parseFromSliceLeaky(ServeRequest, arena, line, .{ .ignore_unknown_fields = true }) catch return error.InvalidSteering;
+        if (eql(req.method, "cancel")) return error.Cancelled;
+        if (eql(req.method, "continue")) return null;
+        const text = req.param("text");
+        if (!eql(req.method, "steer") or text != .string) return error.InvalidSteering;
+        return text.string;
+    }
+};
+
 fn runServe(
     out: *Io.Writer,
     err_out: *Io.Writer,
@@ -1452,26 +1505,23 @@ fn runServe(
         defer req_arena_state.deinit();
         const ra = req_arena_state.allocator();
 
-        const Req = struct { id: ?std.json.Value = null, method: []const u8 = "", params: ?std.json.Value = null };
-        const req = std.json.parseFromSliceLeaky(Req, ra, line, .{ .ignore_unknown_fields = true }) catch {
+        const req = std.json.parseFromSliceLeaky(ServeRequest, ra, line, .{ .ignore_unknown_fields = true }) catch {
             try out.writeAll("{\"ok\":false,\"error\":\"bad_json\"}\n");
             try out.flush();
             continue;
         };
         if (eql(req.method, "run")) {
-            const goal = if (req.params) |p|
-                (if (p == .object) (if (p.object.get("goal")) |g| (if (g == .string) g.string else null) else null) else null)
-            else
-                null;
-            const events = if (req.params) |p| (if (p == .object) p.object.get("events") else null) else null;
+            const goal = req.param("goal");
+            var steering = ServeSteering{ .io = io, .in = &ir.interface, .out = out };
             const sink = scoot.agent.EventSink{ .ctx = out, .emitFn = serveEvent, .runFn = serveRunEvent };
-            if (goal == null) {
+            if (goal != .string) {
                 try out.writeAll("{\"ok\":false,\"error\":\"missing_goal\"}\n");
-            } else if (scoot.api.runDetailedWithOptions(rt, goal.?, .{
+            } else if (scoot.api.runDetailedWithOptions(rt, goal.string, .{
                 .result_allocator = ra,
                 // Progress metadata needs no SSE support from the backend.
                 .stream = false,
-                .event_sink = if (events != null and events.? == .bool and events.?.bool) &sink else null,
+                .event_sink = if (req.enabled("events")) &sink else null,
+                .steering = if (req.enabled("steer")) .{ .ctx = &steering, .readFn = ServeSteering.read } else null,
             })) |res| {
                 try out.writeAll("{\"ok\":true,\"session_id\":");
                 try scoot.jsonio.writeString(out, res.session_id);
@@ -1481,6 +1531,7 @@ fn runServe(
             } else |err| {
                 try out.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
             }
+            if (steering.partial) return out.flush();
         } else if (eql(req.method, "session.list")) {
             if (scoot.session.list(ra, io, cfg.dirs.sessions_dir)) |list| {
                 try out.print("{{\"ok\":true,\"count\":{d}}}\n", .{list.len});

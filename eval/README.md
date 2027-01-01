@@ -19,6 +19,10 @@ python3 eval/p6_protocol_smoke.py
 python3 eval/p6_history_smoke.py
 python3 eval/p7_session_smoke.py
 python3 eval/p7_gateway_smoke.py
+python3 eval/p8_project_smoke.py
+python3 eval/p8_steer_smoke.py
+python3 eval/p8_tui_smoke.py
+python3 eval/p8_review_test.py
 
 # Full suite (including <=1 MB pure-static Linux x86_64/aarch64 checks)
 make eval
@@ -51,6 +55,8 @@ The P5 suites check task deadlines and cumulative token limits, CLI and TUI sess
 The P6 suites use a loopback gateway. `p6_protocol_smoke.py` checks JSON and SSE completion, error handling and single-choice execution. `p6_history_smoke.py` checks long session rows, UTF-8 titles and paged recall after compaction. Each accepts an optional binary path as its first argument.
 
 The P7 suites run offline against a separate binary or the default build. `p7_session_smoke.py` checks receipt validation, fork and recovery without replay. `p7_gateway_smoke.py` checks multiline SSE and size limits, bounded compatibility retries, usage and terminal events, and the final newline marker.
+
+The P8 suites exercise exact-directory project guidance, JSONL and terminal steering, compaction, interrupted tasks and approval boundaries. Pass the binary as the first argument to each smoke test. `p8_review_test.py` uses Git and Python temporary repositories to check pre-existing edits, change export and metadata filtering.
 
 ## Compare tool profiles on a local model
 

@@ -168,13 +168,17 @@ const first_limit = 1024;
 const Retained = struct {
     first: usize,
     prefix: usize,
-    user: usize,
+    task: usize,
     receipt: usize,
+
+    fn includes(self: Retained, archive: []const Message, i: usize, state: *const Context) bool {
+        return i < self.prefix or (i >= self.task and archive[i].role == .user) or i == self.receipt or state.pinned(i);
+    }
 
     fn bytes(self: Retained, archive: []const Message, state: Context) usize {
         var required: usize = 0;
         for (archive, 0..) |m, i| {
-            if (i < self.prefix or i == self.user or i == self.receipt or state.pinned(i)) {
+            if (self.includes(archive, i, &state)) {
                 required += if (state.clip_first and i == self.first and !state.pinned(i)) first_limit else historyBytes(archive[i..][0..1]);
             } else if (i == state.summary) required += m.content.len;
         }
@@ -195,7 +199,14 @@ fn retained(sess: *const session.Session) Retained {
     // The one-shot recovery note immediately precedes the verification prompt.
     // Never let a successful response discard unseen unknown outcomes.
     const receipt = if (sess.journal.recovering and user > 0 and user < n) user - 1 else n;
-    return .{ .first = first, .prefix = prefix, .user = user, .receipt = receipt };
+    // A user message following tool results adds constraints to the current
+    // task. Keep every such note and its original goal, including on replay.
+    var task = user;
+    while (task < n and task > first and archive[task - 1].role == .tool) {
+        task -= 1;
+        while (task > first and archive[task].role != .user) task -= 1;
+    }
+    return .{ .first = first, .prefix = prefix, .task = task, .receipt = receipt };
 }
 
 /// Use the same per-result allowance as rebuild before formatting a recall
@@ -214,8 +225,6 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
     const keep = retained(sess);
     const prefix = keep.prefix;
     const first = keep.first;
-    const user = keep.user;
-    const receipt = keep.receipt;
     if (n <= prefix) return false;
 
     var next = state;
@@ -226,19 +235,22 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
         var target = options.target_budget_bytes orelse std.math.maxInt(usize);
         const before = historyBytes(sess.items());
         var required = keep.bytes(archive, state);
+        // A user note immediately after tool receipts is steering the same
+        // task. Keep that batch together with the new instruction.
+        const batch_end = if (n >= 2 and archive[n - 1].role == .user and archive[n - 2].role == .tool) n - 1 else n;
         if (options.on_overflow) {
             // The 65% shrink target is advisory. A retry must retain the
             // latest tool batch, including evidence of completed writes when
             // the same batch also returned a context_compact summary.
-            const start = groupStart(archive, n - 1);
+            const start = groupStart(archive, batch_end - 1);
             var batch: usize = 0;
             if (archive[start].tool_calls.len != 0 and !state.pinned(start)) {
                 batch = historyBytes(archive[start..][0..1]);
-                for (archive[start + 1 ..], start + 1..) |result, i| {
+                for (archive[start + 1 .. batch_end], start + 1..) |result, i| {
                     if (i != summary) batch += @min(result.content.len, 256);
                 }
             }
-            if (required + batch > target and !next.clip_first and first < prefix and user < n and
+            if (required + batch > target and !next.clip_first and first < prefix and keep.task > first and keep.task < n and
                 archive[first].content.len > first_limit and !state.pinned(first))
             {
                 next.clip_first = true;
@@ -254,9 +266,9 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
         var clipped = false;
         while (cut > floor) {
             const start = groupStart(archive, cut - 1);
-            const newest_tools = cut == n and archive[start].tool_calls.len > 0;
+            const newest_tools = cut == batch_end and archive[start].tool_calls.len > 0;
             if (start < desired and !newest_tools) break;
-            if (start != user and start != receipt and !state.pinned(start)) {
+            if (!keep.includes(archive, start, &state)) {
                 var cost = historyBytes(archive[start..cut]);
                 if (summary >= start and summary < cut) cost -= archive[summary].content.len;
                 if (cost > room) {
@@ -270,7 +282,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
                     }
                     next.clip_limit = (room - call_bytes) / @max(1, cut - start - 1);
                     if (options.on_overflow) next.clip_limit = @max(next.clip_limit, 256);
-                    next.clip_end = n;
+                    next.clip_end = batch_end;
                     clipped = true;
                     cut = start;
                     room = 0;
@@ -302,7 +314,7 @@ fn rebuild(gpa: Allocator, sess: *session.Session, state: Context, opts: ?Option
             try adopt(gpa, &owned, marker);
             if (marker.len > 0) try rebuilt.append(gpa, .{ .role = .assistant, .content = marker });
         }
-        if (i < prefix or i >= next.suffix or i == user or i == receipt or state.pinned(i)) {
+        if (i >= next.suffix or keep.includes(archive, i, &state)) {
             var shown = m;
             const clip_first = i == first and next.clip_first and !state.pinned(i);
             if (clip_first or (i >= next.suffix and i < next.clip_end and m.role == .tool and i != summary and m.content.len > next.clip_limit)) {
